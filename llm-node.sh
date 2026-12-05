@@ -19,7 +19,8 @@
 #    curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/llm-node.sh | sudo bash
 #    curl -fsSL .../llm-node.sh | sudo TS_AUTHKEY=tskey-auth-xxx bash
 #    curl -fsSL .../llm-node.sh | sudo bash -s -- --model Qwen/Qwen3-8B
-#    sudo bash llm-node.sh [--base] [--model ORG/REPO[:QUANT]] [--info] [--stop] [--help]
+#    sudo bash llm-node.sh [--base] [--model ORG/REPO[:QUANT]] [--gateway] [--info] [--stop] [--help]
+#      --gateway : reinstala/reconfigura só o LiteLLM (+ Postgres), sem mexer no modelo
 #
 #  Google Colab / container sem systemd (nunca pede reboot nem instala driver):
 #    via SSH (tem TTY, então ele pergunta key/modelo normalmente; use tmux p/ sobreviver a queda):
@@ -38,7 +39,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.4.0"
 
 GATEWAY_PORT="${GATEWAY_PORT:-}"
 BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
@@ -840,6 +841,42 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
 }
 
 # ----------------------------------------------------------------------------- gateway
+# ----------------------------------------------------------------------------- Postgres p/ o painel do LiteLLM
+DB_URL=""
+pg_start() {
+  if (( HAS_SYSTEMD )); then systemctl enable --now postgresql >/dev/null 2>&1 || true; return 0; fi
+  local ver name _rest
+  while read -r ver name _rest; do
+    [[ -n $ver ]] && pg_ctlcluster "$ver" "$name" start >/dev/null 2>&1 || true
+  done < <(pg_lsclusters --no-header 2>/dev/null)
+}
+pg_sql() { runuser -u postgres -- psql -v ON_ERROR_STOP=1 -tAq "$@"; }
+setup_gateway_db() {   # GATEWAY_DB=0 desliga
+  DB_URL=""
+  [[ ${GATEWAY_DB:-1} == 1 ]] || { log "GATEWAY_DB=0: painel sem banco."; return 0; }
+  step "Postgres local para o LiteLLM (keys, usuários, gastos no painel)"
+  if ! command -v pg_lsclusters >/dev/null 2>&1; then
+    apt-get install -y -qq postgresql >/dev/null || { warn "Não instalou o postgresql; seguindo sem banco."; return 0; }
+  fi
+  pg_start
+  local port i pass
+  port=$(pg_lsclusters --no-header 2>/dev/null | awk '$4=="online"{print $3; exit}')
+  [[ -n $port ]] || port=5432
+  for i in {1..30}; do pg_isready -q -h 127.0.0.1 -p "$port" && break; sleep 1; done
+  pg_isready -q -h 127.0.0.1 -p "$port" || { warn "Postgres não respondeu na porta $port; seguindo sem banco."; return 0; }
+  pass=$(state_get DB_PASS)
+  if [[ -z $pass ]]; then pass=$(openssl rand -hex 24); state_set DB_PASS "$pass"; fi
+  if [[ $(pg_sql -c "SELECT 1 FROM pg_roles WHERE rolname='litellm'") == 1 ]]; then
+    pg_sql -c "ALTER ROLE litellm WITH LOGIN PASSWORD '$pass'"
+  else
+    pg_sql -c "CREATE ROLE litellm WITH LOGIN PASSWORD '$pass'"
+  fi
+  [[ $(pg_sql -c "SELECT 1 FROM pg_database WHERE datname='litellm'") == 1 ]] \
+    || pg_sql -c "CREATE DATABASE litellm OWNER litellm"
+  DB_URL="postgresql://litellm:$pass@127.0.0.1:$port/litellm"
+  log "Banco pronto: postgresql://litellm@127.0.0.1:$port/litellm"
+}
+
 deploy_gateway() {     # alias ctx maxout
   local alias=$1 ctx=$2 maxout=$3 key
   install_uv
@@ -848,9 +885,22 @@ deploy_gateway() {     # alias ctx maxout
     uv venv --python 3.12 "$GW_VENV"
     uv pip install --python "$GW_VENV/bin/python" 'litellm[proxy]'
   fi
+  setup_gateway_db
+  if [[ -n $DB_URL ]] && ! "$GW_VENV/bin/python" -c 'import prisma' >/dev/null 2>&1; then
+    uv pip install --python "$GW_VENV/bin/python" prisma
+  fi
   key=$(state_get API_KEY)
   if [[ -z $key ]]; then key="sk-local-$(openssl rand -hex 24)"; state_set API_KEY "$key"; fi
-  printf 'LITELLM_MASTER_KEY=%s\n' "$key" >"$GW_ENV"; chmod 600 "$GW_ENV"
+  {
+    printf 'LITELLM_MASTER_KEY=%s\n' "$key"
+    printf 'UI_USERNAME=%s\n' "${UI_USERNAME:-admin}"
+    printf 'UI_PASSWORD=%s\n' "${UI_PASSWORD:-$key}"
+    if [[ -n $DB_URL ]]; then
+      printf 'DATABASE_URL=%s\n' "$DB_URL"
+      printf 'STORE_MODEL_IN_DB=True\n'
+      printf 'PATH=%s\n' "$GW_VENV/bin:/usr/local/bin:/usr/bin:/bin"   # prisma CLI do venv
+    fi
+  } >"$GW_ENV"; chmod 600 "$GW_ENV"
   {
     echo '#!/usr/bin/env bash'
     printf 'set -a; . %q; set +a\n' "$GW_ENV"
@@ -887,7 +937,7 @@ EOF
   : >"$GATEWAY_LOG"
   svc_start llm-gateway
   log "Subindo gateway na porta $GATEWAY_PORT"
-  wait_up "http://127.0.0.1:$GATEWAY_PORT/v1/models" 180 llm-gateway "$GATEWAY_LOG" "Authorization: Bearer $key" \
+  wait_up "http://127.0.0.1:$GATEWAY_PORT/v1/models" 600 llm-gateway "$GATEWAY_LOG" "Authorization: Bearer $key" \
     || { tail -n 30 "$GATEWAY_LOG" >&2; die "Gateway LiteLLM não subiu (log: $GATEWAY_LOG)."; }
 
   step "Testando as duas APIs pelo gateway"
@@ -1107,6 +1157,7 @@ main() {
       --model=*) arg_model=${1#*=} ;;
       --info)    mode=info ;;
       --stop)    mode=stop ;;
+      --gateway) mode=gateway ;;
       -h|--help) usage; exit 0 ;;
       *) die "Opção desconhecida: $1 (veja --help)" ;;
     esac
@@ -1125,6 +1176,11 @@ main() {
   case $mode in
     info) print_info; exit 0 ;;
     stop) stop_model; exit 0 ;;
+    gateway)
+      [[ -n $(state_get MODEL_ALIAS) ]] || die "Nenhum modelo configurado ainda."
+      : "${GATEWAY_PORT:=$(state_get GATEWAY_PORT)}"; : "${GATEWAY_PORT:=4000}"
+      deploy_gateway "$(state_get MODEL_ALIAS)" "$(state_get MODEL_CTX)" "$(state_get MODEL_MAXOUT)"
+      print_info; exit 0 ;;
   esac
 
   if [[ $force_base == 1 || $(state_get BASE_DONE) != 1 ]]; then
