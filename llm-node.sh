@@ -21,7 +21,16 @@
 #    curl -fsSL .../llm-node.sh | sudo bash -s -- --model Qwen/Qwen3-8B
 #    sudo bash llm-node.sh [--base] [--model ORG/REPO[:QUANT]] [--info] [--stop] [--help]
 #
+#  Google Colab / container sem systemd (nunca pede reboot nem instala driver):
+#    via SSH (tem TTY, então ele pergunta key/modelo normalmente; use tmux p/ sobreviver a queda):
+#      tmux new -s llm 'curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/llm-node.sh | bash'
+#    via célula (sem TTY, tudo por variável):
+#      %env TS_AUTHKEY=tskey-auth-xxx
+#      %env HF_MODEL=unsloth/Qwen3-8B-GGUF:Q4_K_M    (opcional; sem ele só faz o base)
+#      !curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/llm-node.sh | bash
+#
 #  Variáveis opcionais:
+#    UPGRADE=1 (força apt full-upgrade em container; em host normal já é padrão)
 #    TS_AUTHKEY  TS_HOSTNAME  HF_MODEL  HF_TOKEN  ENGINE=auto|vllm|llamacpp
 #    MAX_CTX (força contexto)  TOOL_PARSER  REASONING_PARSER (vLLM)  NGL (llama.cpp)
 #    GATEWAY_PORT=4000  BIND_ADDR=0.0.0.0  BACKEND_PORT=18080  GPU_MEM_UTIL=0.90
@@ -59,7 +68,14 @@ LOG_DIR=/var/log/llm-node
 BACKEND_LOG=$LOG_DIR/backend.log
 GATEWAY_LOG=$LOG_DIR/gateway.log
 
+GW_LAUNCHER=$APP_DIR/run-gateway.sh
+PID_DIR=/run/llm-node
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
+
+# Colab/containers não têm systemd como PID 1: aí os serviços rodam via setsid/nohup.
+HAS_SYSTEMD=0; [[ -d /run/systemd/system ]] && HAS_SYSTEMD=1
+IN_COLAB=0; [[ -n ${COLAB_RELEASE_TAG:-} || -d /content ]] && IN_COLAB=1
+UPGRADE="${UPGRADE:-$HAS_SYSTEMD}"
 
 # ----------------------------------------------------------------------------- saída
 if [[ -t 1 ]]; then C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_B=$'\e[1;36m'; C_0=$'\e[0m'
@@ -127,7 +143,13 @@ check_os() {
   # shellcheck disable=SC1091
   . /etc/os-release
   [[ ${ID:-} == ubuntu ]] || die "Feito para Ubuntu (detectado: ${ID:-?})."
-  dpkg --compare-versions "${VERSION_ID:-0}" ge 24.04 || die "Precisa Ubuntu 24.04+ (detectado: ${VERSION_ID:-?})."
+  if (( HAS_SYSTEMD )); then
+    dpkg --compare-versions "${VERSION_ID:-0}" ge 24.04 || die "Precisa Ubuntu 24.04+ (detectado: ${VERSION_ID:-?})."
+  else
+    dpkg --compare-versions "${VERSION_ID:-0}" ge 22.04 || die "Precisa Ubuntu 22.04+ (detectado: ${VERSION_ID:-?})."
+    log "Modo container (sem systemd$( (( IN_COLAB )) && echo ', Colab')): serviços em background (setsid, sobrevivem ao fim do SSH), Tailscale userspace."
+    [[ -n ${SSH_CONNECTION:-} && -z ${TMUX:-}${STY:-} ]] && warn "Rodando direto no SSH: se a conexão cair no meio da instalação, o script morre. Prefira rodar dentro do tmux."
+  fi
   [[ $(uname -m) == x86_64 ]] || warn "Arquitetura $(uname -m): vLLM/llama.cpp prebuilt aqui assumem x86_64."
 }
 
@@ -136,7 +158,11 @@ check_os() {
 # =============================================================================
 apt_base() {
   apt-get update
-  apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+  if [[ $UPGRADE == 1 ]]; then
+    apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+  else
+    log "Container: full-upgrade pulado (não mexer no CUDA/Python da imagem). UPGRADE=1 para forçar."
+  fi
   apt-get install -y curl ca-certificates gnupg jq git pciutils unzip tar openssl \
     python3 python3-venv build-essential libgomp1 lsb-release
   apt-get -y autoremove
@@ -149,11 +175,24 @@ install_node() {
   log "node $(node -v)  |  npm $(npm -v)"
 }
 
+ts_start_daemon() {
+  if (( HAS_SYSTEMD )); then systemctl enable --now tailscaled; return 0; fi
+  tailscale status >/dev/null 2>&1 && return 0
+  pgrep -x tailscaled >/dev/null 2>&1 && { sleep 2; return 0; }
+  mkdir -p /var/lib/tailscale /var/run/tailscale "$LOG_DIR"
+  # sem /dev/net/tun: netstack userspace; conexões que chegam pela tailnet vão pro localhost
+  setsid nohup tailscaled --tun=userspace-networking \
+    --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock \
+    >>"$LOG_DIR/tailscaled.log" 2>&1 </dev/null &
+  local i; for i in {1..20}; do tailscale status >/dev/null 2>&1 && break; [[ -S /var/run/tailscale/tailscaled.sock ]] && break; sleep 1; done
+  [[ -S /var/run/tailscale/tailscaled.sock ]] || die "tailscaled não subiu (veja $LOG_DIR/tailscaled.log)."
+}
+
 install_tailscale() {
   if ! command -v tailscale >/dev/null 2>&1; then
     curl -fsSL https://tailscale.com/install.sh | sh
   fi
-  systemctl enable --now tailscaled
+  ts_start_daemon
   if ts_running; then
     log "Tailscale já conectado: $(ts_dns) ($(ts_ip))"
     return 0
@@ -166,6 +205,7 @@ install_tailscale() {
   fi
   local -a args=(--authkey="$key" --reset)
   [[ -n ${TS_HOSTNAME:-} ]] && args+=(--hostname="$TS_HOSTNAME")
+  (( HAS_SYSTEMD )) || args+=(--accept-dns=false)
   tailscale up "${args[@]}"
   ts_running || die "tailscale up não conectou (veja: tailscale status)."
   log "Conectado na tailnet: $(ts_dns) ($(ts_ip))"
@@ -174,15 +214,9 @@ install_tailscale() {
 # ----------------------------------------------------------------------------- GPU
 GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0
 
-ensure_nvidia_driver() {
+ensure_nvidia_driver() {   # só verifica: nunca instala driver nem pede reboot
   nvidia-smi >/dev/null 2>&1 && return 0
-  warn "GPU NVIDIA detectada, mas o driver não está funcionando (nvidia-smi falhou)."
-  if confirm "Instalar o driver recomendado (ubuntu-drivers) agora? Vai exigir reboot." s; then
-    apt-get install -y ubuntu-drivers-common
-    ubuntu-drivers install
-    state_set NEED_REBOOT 1
-    warn "Driver instalado. Reinicie (sudo reboot) e rode o mesmo comando de novo."
-  fi
+  warn "GPU NVIDIA visível, mas nvidia-smi falhou (sem driver no host/imagem). Seguindo sem CUDA."
   return 1
 }
 
@@ -190,7 +224,7 @@ test_gpu() {
   GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0
   local pci
   pci=$(lspci 2>/dev/null | grep -Ei 'vga|3d controller|display controller' || true)
-  if   grep -qi nvidia <<<"$pci"; then GPU_VENDOR=nvidia
+  if   nvidia-smi -L >/dev/null 2>&1 || grep -qi nvidia <<<"$pci"; then GPU_VENDOR=nvidia
   elif grep -Eqi 'amd/ati|advanced micro' <<<"$pci"; then GPU_VENDOR=amd
   elif grep -qi intel <<<"$pci"; then GPU_VENDOR=intel
   fi
@@ -237,7 +271,6 @@ base_phase() {
   step "4/4  GPU";                  test_gpu
   state_set BASE_DONE 1
   state_set BASE_DATE "$(date -Is)"
-  [[ -f /var/run/reboot-required ]] && warn "O sistema pede reboot (kernel/libs atualizados)."
   return 0
 }
 
@@ -309,14 +342,51 @@ write_launcher() {     # write_launcher "linha extra de env" cmd args...
     echo '#!/usr/bin/env bash'
     echo '# gerado por llm-node.sh — não editar à mão'
     printf 'export HF_HOME=%q\n' "$HF_HOME_DIR"
+    printf '[ -f %q ] && { set -a; . %q; set +a; }\n' "$HF_ENV" "$HF_ENV"
     [[ -n $extra ]] && echo "$extra"
     printf 'exec'; printf ' %q' "$@"; echo
   } >"$LAUNCHER"
   chmod 755 "$LAUNCHER"
 }
 
+# ---- serviços: systemd quando existe, senão setsid/nohup com pidfile ----
+svc_launcher() { [[ $1 == llm-backend ]] && echo "$LAUNCHER" || echo "$GW_LAUNCHER"; }
+svc_log()      { [[ $1 == llm-backend ]] && echo "$BACKEND_LOG" || echo "$GATEWAY_LOG"; }
+svc_stop() {
+  local u=$1 pid i
+  if (( HAS_SYSTEMD )); then systemctl stop "$u.service" >/dev/null 2>&1 || true; return 0; fi
+  pid=$(cat "$PID_DIR/$u.pid" 2>/dev/null || true)
+  if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    for i in {1..20}; do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f "$PID_DIR/$u.pid"
+}
+svc_start() {          # (re)inicia
+  local u=$1
+  if (( HAS_SYSTEMD )); then
+    systemctl enable "$u.service" >/dev/null 2>&1; systemctl restart "$u.service"; return 0
+  fi
+  svc_stop "$u"; mkdir -p "$PID_DIR"
+  setsid nohup "$(svc_launcher "$u")" >>"$(svc_log "$u")" 2>&1 </dev/null &
+  echo $! >"$PID_DIR/$u.pid"
+}
+svc_alive() {
+  local u=$1 pid
+  if (( HAS_SYSTEMD )); then systemctl is-active --quiet "$u.service"; return; fi
+  pid=$(cat "$PID_DIR/$u.pid" 2>/dev/null || true)
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null
+}
+svc_restarts()   { if (( HAS_SYSTEMD )); then systemctl show -p NRestarts --value "$1.service"; else echo 0; fi; }
+svc_killed_oom() { (( HAS_SYSTEMD )) && [[ $(systemctl show -p ExecMainStatus --value "$1.service") == 9 ]]; }
+svc_disable() {
+  if (( HAS_SYSTEMD )); then systemctl disable --now "$1.service" >/dev/null 2>&1 || true; else svc_stop "$1"; fi
+}
+
 write_units() {
   mkdir -p "$LOG_DIR"
+  (( HAS_SYSTEMD )) || return 0
   cat >/etc/systemd/system/llm-backend.service <<EOF
 [Unit]
 Description=LLM backend (vLLM / llama.cpp) - llm-node
@@ -344,8 +414,7 @@ Wants=network-online.target llm-backend.service
 
 [Service]
 Type=simple
-EnvironmentFile=$GW_ENV
-ExecStart=$GW_VENV/bin/litellm --config $GW_CONF --host $BIND_ADDR --port $GATEWAY_PORT
+ExecStart=$GW_LAUNCHER
 Restart=always
 RestartSec=5
 StandardOutput=append:$GATEWAY_LOG
@@ -360,10 +429,10 @@ EOF
 wait_up() {            # wait_up url timeout_s unit log [header]
   local url=$1 to=$2 unit=$3 lg=$4 hdr=${5:-} t=0 r0
   local -a h=(); [[ -n $hdr ]] && h=(-H "$hdr")
-  r0=$(systemctl show -p NRestarts --value "$unit")
+  r0=$(svc_restarts "$unit")
   while (( t < to )); do
     curl -fsS -m 5 "${h[@]}" "$url" >/dev/null 2>&1 && return 0
-    if [[ $(systemctl show -p NRestarts --value "$unit") != "$r0" ]] || ! systemctl is-active --quiet "$unit"; then
+    if [[ $(svc_restarts "$unit") != "$r0" ]] || ! svc_alive "$unit"; then
       return 1
     fi
     sleep 5; t=$(( t + 5 ))
@@ -373,7 +442,8 @@ wait_up() {            # wait_up url timeout_s unit log [header]
 }
 
 stop_model() {
-  systemctl disable --now llm-gateway.service llm-backend.service >/dev/null 2>&1 || true
+  svc_disable llm-gateway
+  svc_disable llm-backend
   state_set MODEL_ACTIVE 0
   log "Modelo e gateway parados."
 }
@@ -440,16 +510,15 @@ PY
     [[ -n $ctx ]] && cmd+=(--max-model-len "$ctx")
     write_launcher "" "${cmd[@]}"
     : >"$BACKEND_LOG"
-    systemctl enable llm-backend.service >/dev/null 2>&1
-    systemctl restart llm-backend.service
+    svc_start llm-backend
     log "Subindo vLLM (tentativa $attempt, contexto: ${ctx:-máximo do modelo})"
-    if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 2400 llm-backend.service "$BACKEND_LOG"; then
+    if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 2400 llm-backend "$BACKEND_LOG"; then
       CTX=$(curl -fsS "http://127.0.0.1:$BACKEND_PORT/v1/models" | jq -r '.data[0].max_model_len // empty')
       CTX=${CTX:-${ctx:-0}}
       log "vLLM no ar. Contexto efetivo: $CTX tokens"
       return 0
     fi
-    systemctl stop llm-backend.service
+    svc_stop llm-backend
     est=$(grep -oP 'estimated maximum model length is \K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
     [[ -z $est ]] && est=$(grep -oP 'stored in KV cache \(\K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
     if [[ -n $est ]]; then
@@ -468,8 +537,36 @@ PY
 }
 
 # ----------------------------------------------------------------------------- llama.cpp
-install_llamacpp() {   # flavor: vulkan|cpu
+build_llamacpp_cuda() {
+  local nvcc cc src=$APP_DIR/llama.cpp-src
+  nvcc=$(command -v nvcc || true); [[ -z $nvcc && -x /usr/local/cuda/bin/nvcc ]] && nvcc=/usr/local/cuda/bin/nvcc
+  [[ -n $nvcc ]] || { warn "nvcc não encontrado (sem CUDA toolkit)."; return 1; }
+  apt-get install -y -qq cmake git build-essential >/dev/null
+  cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' .' || true)
+  rm -rf "$src"
+  git clone --depth 1 https://github.com/ggml-org/llama.cpp "$src" || return 1
+  local -a opts=(-DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="$nvcc" -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF)
+  [[ $cc =~ ^[0-9]+$ ]] && opts+=(-DCMAKE_CUDA_ARCHITECTURES="$cc")
+  cmake -S "$src" -B "$src/build" "${opts[@]}" || return 1
+  cmake --build "$src/build" --config Release -j"$(nproc)" --target llama-server || return 1
+  [[ -x $src/build/bin/llama-server ]] || return 1
+  rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
+  cp -a "$src/build/bin/." "$LLAMA_DIR/"
+  echo "cuda $(git -C "$src" rev-parse --short HEAD) sm_${cc:-?}" >"$LLAMA_DIR/.build"
+  LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --version >/dev/null 2>&1
+}
+
+install_llamacpp() {   # flavor: cuda|vulkan|cpu
   local flavor=$1
+  if [[ $flavor == cuda ]]; then
+    if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == cuda ]]; then
+      log "llama.cpp já instalado ($(cat "$LLAMA_DIR/.build"))"; return 0
+    fi
+    step "Compilando llama.cpp com CUDA (alguns minutos)"
+    if build_llamacpp_cuda; then log "llama.cpp CUDA pronto ($(cat "$LLAMA_DIR/.build"))"; return 0; fi
+    if (( VULKAN_OK )); then flavor=vulkan; else flavor=cpu; fi
+    warn "Build CUDA falhou; usando release prebuilt ($flavor)."
+  fi
   if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == "$flavor" ]]; then
     log "llama.cpp já instalado ($(cat "$LLAMA_DIR/.build"))"; return 0
   fi
@@ -543,7 +640,7 @@ pick_gguf() {          # meta quant
 deploy_llamacpp() {    # repo quant meta alias -> define CTX
   local repo=$1 quant=$2 meta=$3 alias=$4
   local flavor=cpu
-  (( VULKAN_OK )) && flavor=vulkan
+  if (( GPU_OK )); then flavor=cuda; elif (( VULKAN_OK )); then flavor=vulkan; fi
   [[ $GPU_VENDOR == nvidia && $GPU_OK == 0 ]] && warn "NVIDIA sem driver: llama.cpp vai rodar na CPU."
   install_llamacpp "$flavor"
 
@@ -552,7 +649,7 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
   for f in "${GGUF_FILES[@]}"; do total=$(( total + $(meta_file_size "$meta" "$f") )); done
   local total_mb=$(( total / 1048576 ))
   log "Arquivo: $GGUF_MAIN (${#GGUF_FILES[@]} parte(s), $(human_mb "$total_mb"))"
-  if [[ $flavor == vulkan ]] && (( GPU_VRAM_MB > 0 && total_mb * 100 > GPU_VRAM_MB * 92 )); then
+  if [[ $flavor != cpu ]] && (( GPU_VRAM_MB > 0 && total_mb * 100 > GPU_VRAM_MB * 92 )); then
     warn "Modelo ($(human_mb "$total_mb")) maior que a VRAM ($(human_mb "$GPU_VRAM_MB")). Escolha um quant menor ou use NGL=<camadas> pra offload parcial."
     confirm "Continuar mesmo assim?" n || return 1
   fi
@@ -569,23 +666,21 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
       "$LLAMA_DIR/llama-server" -m "$model_path" --alias "$alias" \
       --host 127.0.0.1 --port "$BACKEND_PORT" --jinja -ngl "$ngl" -c "$ctx" -np 1
     : >"$BACKEND_LOG"
-    systemctl enable llm-backend.service >/dev/null 2>&1
-    systemctl restart llm-backend.service
+    svc_start llm-backend
     log "Subindo llama.cpp (tentativa $attempt, ctx=$([[ $ctx == 0 ]] && echo 'máximo do modelo' || echo "$ctx"), ngl=$ngl)"
-    if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 1800 llm-backend.service "$BACKEND_LOG"; then
+    if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 1800 llm-backend "$BACKEND_LOG"; then
       got=$(curl -fsS "http://127.0.0.1:$BACKEND_PORT/props" 2>/dev/null | jq -r '.default_generation_settings.n_ctx // empty' || true)
       [[ -z $got ]] && got=$(grep -oP '\bn_ctx\s*=\s*\K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
       CTX=${got:-$ctx}
       log "llama.cpp no ar. Contexto efetivo: $CTX tokens"
       return 0
     fi
-    systemctl stop llm-backend.service
+    svc_stop llm-backend
     if grep -qiE 'unknown model architecture|invalid magic|failed to read' "$BACKEND_LOG"; then
       tail -n 30 "$BACKEND_LOG" >&2
       die "Esse GGUF não é suportado por este llama.cpp."
     fi
-    local status; status=$(systemctl show -p ExecMainStatus --value llm-backend.service)
-    if grep -qiE 'alloc|out of memory|OutOfDeviceMemory|failed to create context|failed to initialize the context' "$BACKEND_LOG" || [[ $status == 9 ]]; then
+    if grep -qiE 'alloc|out of memory|OutOfDeviceMemory|failed to create context|failed to initialize the context' "$BACKEND_LOG" || svc_killed_oom llm-backend; then
       train=$(grep -oP 'n_ctx_train\s*=\s*\K[0-9]+' "$BACKEND_LOG" | head -n1 || true)
       [[ $ctx == 0 ]] && ctx=${train:-32768}
       if (( ctx > 4096 )); then
@@ -616,6 +711,12 @@ deploy_gateway() {     # alias ctx maxout
   key=$(state_get API_KEY)
   if [[ -z $key ]]; then key="sk-local-$(openssl rand -hex 24)"; state_set API_KEY "$key"; fi
   printf 'LITELLM_MASTER_KEY=%s\n' "$key" >"$GW_ENV"; chmod 600 "$GW_ENV"
+  {
+    echo '#!/usr/bin/env bash'
+    printf 'set -a; . %q; set +a\n' "$GW_ENV"
+    printf 'exec %q --config %q --host %q --port %q\n' "$GW_VENV/bin/litellm" "$GW_CONF" "$BIND_ADDR" "$GATEWAY_PORT"
+  } >"$GW_LAUNCHER"
+  chmod 755 "$GW_LAUNCHER"
 
   item() {
     cat <<EOF
@@ -644,10 +745,9 @@ EOF
 
   write_units
   : >"$GATEWAY_LOG"
-  systemctl enable llm-gateway.service >/dev/null 2>&1
-  systemctl restart llm-gateway.service
+  svc_start llm-gateway
   log "Subindo gateway na porta $GATEWAY_PORT"
-  wait_up "http://127.0.0.1:$GATEWAY_PORT/v1/models" 180 llm-gateway.service "$GATEWAY_LOG" "Authorization: Bearer $key" \
+  wait_up "http://127.0.0.1:$GATEWAY_PORT/v1/models" 180 llm-gateway "$GATEWAY_LOG" "Authorization: Bearer $key" \
     || { tail -n 30 "$GATEWAY_LOG" >&2; die "Gateway LiteLLM não subiu (log: $GATEWAY_LOG)."; }
 
   step "Testando as duas APIs pelo gateway"
@@ -708,7 +808,6 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
 
   step "Checando GPU"
   test_gpu
-  [[ $(state_get NEED_REBOOT) == 1 ]] && die "Reinicie a máquina (driver novo) e rode de novo."
 
   local engine=$ENGINE
   if [[ $engine == auto ]]; then
@@ -724,7 +823,7 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
   alias=$(basename "$repo" | tr '[:upper:]' '[:lower:]' | sed -E 's/[-_.]gguf$//')
 
   local old; old=$(state_get MODEL_ID)
-  if [[ -n $old ]]; then systemctl stop llm-gateway.service llm-backend.service >/dev/null 2>&1 || true; fi
+  if [[ -n $old ]]; then svc_stop llm-gateway; svc_stop llm-backend; fi
 
   : "${GATEWAY_PORT:=$(state_get GATEWAY_PORT)}"; : "${GATEWAY_PORT:=4000}"
   state_set GATEWAY_PORT "$GATEWAY_PORT"
@@ -835,7 +934,7 @@ model_menu() {
 
   local cur active
   cur=$(state_get MODEL_ID); active="parado"
-  systemctl is-active --quiet llm-gateway.service 2>/dev/null && active="ativo"
+  svc_alive llm-gateway && active="ativo"
   if [[ -n $cur ]]; then
     echo
     echo "Modelo atual: $cur ($(state_get MODEL_ENGINE), $active)"
@@ -880,8 +979,6 @@ main() {
   mkdir -p "$STATE_DIR" "$APP_DIR" "$LOG_DIR"; chmod 700 "$STATE_DIR"
   log "llm-node $SCRIPT_VERSION"
 
-  if [[ $(state_get NEED_REBOOT) == 1 ]] && nvidia-smi >/dev/null 2>&1; then state_set NEED_REBOOT 0; fi
-
   case $mode in
     info) print_info; exit 0 ;;
     stop) stop_model; exit 0 ;;
@@ -889,10 +986,6 @@ main() {
 
   if [[ $force_base == 1 || $(state_get BASE_DONE) != 1 ]]; then
     base_phase
-    if [[ $(state_get NEED_REBOOT) == 1 ]]; then
-      warn "Pare aqui: reinicie (sudo reboot) e rode o mesmo comando. Ele vai direto pra parte do modelo."
-      exit 0
-    fi
     if [[ -z $arg_model && -z $(state_get MODEL_ID) ]]; then
       if ! confirm "Base pronto. Quer subir um modelo do Hugging Face agora?" n; then
         log "Pronto. Tailscale: $(ts_dns) ($(ts_ip)). Rode o comando de novo quando quiser subir um modelo."
