@@ -40,7 +40,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.5.0"
+SCRIPT_VERSION="1.6.0"
 
 GATEWAY_PORT="${GATEWAY_PORT:-}"
 BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
@@ -794,12 +794,33 @@ pick_gguf() {          # meta quant
   local -a all entries=() cand=()
   mapfile -t all < <(jq -r '.siblings[].rfilename | select(test("\\.gguf$")) | select(test("mmproj";"i")|not)' "$meta")
   (( ${#all[@]} )) || die "Repo sem arquivos .gguf utilizáveis."
+  local sub=${GGUF_SUB:-}
+  if [[ -n $sub ]]; then
+    local -a keep=()
+    if [[ $sub == *.gguf ]]; then
+      local base=$sub
+      [[ $sub =~ ^(.*)-[0-9]{5}-of-([0-9]{5})\.gguf$ ]] && base="${BASH_REMATCH[1]}-00001-of-${BASH_REMATCH[2]}.gguf"
+      for e in "${all[@]}"; do [[ $e == "$base" ]] && keep+=("$e"); done
+      if (( ! ${#keep[@]} )); then
+        warn "Arquivo '$sub' não existe no repo. GGUFs disponíveis:"; printf '    %s\n' "${all[@]}" >&2; exit 1
+      fi
+      GGUF_MAIN=$base
+    else
+      for e in "${all[@]}"; do [[ $e == "$sub"/* ]] && keep+=("$e"); done
+      if (( ! ${#keep[@]} )); then
+        warn "Nenhum .gguf em '$sub/'. GGUFs disponíveis:"; printf '    %s\n' "${all[@]}" >&2; exit 1
+      fi
+      all=("${keep[@]}")
+    fi
+  fi
   for e in "${all[@]}"; do
     if [[ $e =~ -[0-9]{5}-of-[0-9]{5}\.gguf$ ]]; then
       [[ $e =~ -00001-of-[0-9]{5}\.gguf$ ]] && entries+=("$e")
     else entries+=("$e"); fi
   done
-  if [[ -n $quant ]]; then
+  if [[ ${sub:-} == *.gguf ]]; then
+    cand=("$GGUF_MAIN")
+  elif [[ -n $quant ]]; then
     for e in "${entries[@]}"; do [[ ${e^^} == *"${quant^^}"* ]] && cand+=("$e"); done
     if (( ! ${#cand[@]} )); then
       warn "Quant '$quant' não encontrado. Disponíveis:"; printf '    %s\n' "${entries[@]}" >&2; exit 1
@@ -1019,13 +1040,23 @@ EOF
 }
 
 # ----------------------------------------------------------------------------- deploy
-deploy_model() {       # deploy_model ORG/REPO[:QUANT]
-  local id=$1 repo quant=
-  id=${id#https://huggingface.co/}; id=${id%/}
-  repo=${id%%:*}; [[ $id == *:* ]] && quant=${id#*:}
+deploy_model() {       # ORG/REPO | ORG/REPO:QUANT | ORG/REPO/pasta/arquivo.gguf | URL do HF (tree/blob/resolve)
+  local id=$1 repo quant='' sub='' rev=main
+  id=${id#https://}; id=${id#http://}; id=${id#huggingface.co/}; id=${id#hf.co/}
+  id=${id%%\?*}; id=${id%/}
+  local re_url='^([^/]+/[^/:]+)/(tree|blob|resolve)/([^/]+)/?(.*)$' re_path='^([^/]+/[^/:]+)/(.+)$'
+  if [[ $id =~ $re_url ]]; then
+    repo=${BASH_REMATCH[1]}; rev=${BASH_REMATCH[3]}; sub=${BASH_REMATCH[4]}
+  elif [[ $id =~ $re_path ]]; then
+    repo=${BASH_REMATCH[1]}; sub=${BASH_REMATCH[2]}
+  else
+    repo=${id%%:*}; [[ $id == *:* ]] && quant=${id#*:}
+  fi
+  sub=${sub%/}
+  [[ $rev != main ]] && warn "Revisão '$rev' ignorada: baixo da main."
   [[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
-    || die "Identifier inválido: '$id' (formato ORG/REPO ou ORG/REPO:QUANT)"
-  step "Modelo: $repo${quant:+  [$quant]}"
+    || die "Identifier inválido: '$id' (ORG/REPO, ORG/REPO:QUANT, ORG/REPO/pasta/arquivo.gguf ou URL do HF)"
+  step "Modelo: $repo${sub:+  [$sub]}${quant:+  [$quant]}"
 
   load_hf_token
   local meta code gated
@@ -1062,6 +1093,11 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
   test_gpu
 
   local engine=$ENGINE
+  if [[ $engine == auto && ( -n $sub || -n $quant ) ]] && (( n_gguf > 0 )); then
+    engine=llamacpp
+    log "Você apontou um GGUF específico: usando llama.cpp mesmo com safetensors no repo."
+    (( TPU_OK )) && warn "TPU não roda GGUF: vai rodar na CPU do host."
+  fi
   if [[ $engine == auto ]]; then
     if   (( n_st > 0 && (GPU_OK || TPU_OK) )); then engine=vllm
     elif (( n_gguf > 0 ));         then engine=llamacpp
@@ -1075,7 +1111,7 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
   local alias
   alias=$(basename "$repo" | tr '[:upper:]' '[:lower:]' | sed -E 's/[-_.]gguf$//')
 
-  local old; old=$(state_get MODEL_ID)
+  local old oldrepo_saved; old=$(state_get MODEL_ID); oldrepo_saved=$(state_get MODEL_REPO)
   if [[ -n $old ]]; then svc_stop llm-gateway; svc_stop llm-backend; fi
 
   : "${GATEWAY_PORT:=$(state_get GATEWAY_PORT)}"; : "${GATEWAY_PORT:=4000}"
@@ -1086,7 +1122,7 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
   CTX=0
   case $engine in
     vllm)     deploy_vllm "$repo" "$meta" "$alias" || die "Cancelado." ;;
-    llamacpp) deploy_llamacpp "$repo" "$quant" "$meta" "$alias" || die "Cancelado." ;;
+    llamacpp) GGUF_SUB=$sub deploy_llamacpp "$repo" "$quant" "$meta" "$alias" || die "Cancelado." ;;
     *) die "ENGINE inválido: $engine" ;;
   esac
   rm -f "$meta"
@@ -1099,6 +1135,7 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
   deploy_gateway "$alias" "$CTX" "$maxout"
 
   state_set MODEL_ID "$id"
+  state_set MODEL_REPO "$repo"
   state_set MODEL_ENGINE "$engine"
   state_set MODEL_ALIAS "$alias"
   state_set MODEL_CTX "$CTX"
@@ -1106,7 +1143,7 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
   state_set MODEL_ACTIVE 1
 
   if [[ -n $old && $old != "$id" ]] && confirm "Apagar arquivos do modelo anterior ($old)?" n; then
-    local oldrepo=${old%%:*}
+    local oldrepo=${oldrepo_saved:-${old%%:*}}
     rm -rf "${MODELS_DIR:?}/$oldrepo" "${HF_HOME_DIR:?}/hub/models--${oldrepo/\//--}" 2>/dev/null || true
   fi
   print_info
