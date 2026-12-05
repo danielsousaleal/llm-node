@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# llm-node.sh  —  Ubuntu 24.04+ / Debian 12+  (x86_64 e ARM64/aarch64)
+# llm-node.sh  —  Ubuntu 24.04+ / Debian 12+ (x86_64, ARM64)  |  Cloud TPU VM (Ubuntu 22.04)
 #
 #  1ª execução : apt update/upgrade, Node.js LTS, Tailscale (login com auth key),
 #                teste da GPU e, SE você quiser, sobe um modelo do Hugging Face.
@@ -32,6 +32,7 @@
 #
 #  Variáveis opcionais:
 #    UPGRADE=1 (força apt full-upgrade em container; em host normal já é padrão)
+#    TPU_BACKEND=vllm-tpu|vllm-torchtpu (Cloud TPU; padrão vllm-tpu)
 #    TS_AUTHKEY  TS_HOSTNAME  HF_MODEL  HF_TOKEN  ENGINE=auto|vllm|llamacpp
 #    MAX_CTX (força contexto)  TOOL_PARSER  REASONING_PARSER (vLLM)  NGL (llama.cpp)
 #    GATEWAY_PORT=4000  BIND_ADDR=0.0.0.0  BACKEND_PORT=18080  GPU_MEM_UTIL=0.90
@@ -39,7 +40,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.4.0"
+SCRIPT_VERSION="1.5.0"
 
 GATEWAY_PORT="${GATEWAY_PORT:-}"
 BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
@@ -169,7 +170,7 @@ check_os() {
   . /etc/os-release
   local id=${ID:-?} ver=${VERSION_ID:-} like=" ${ID_LIKE:-} " min
   case $id in
-    ubuntu) if (( HAS_SYSTEMD )); then min=24.04; else min=22.04; fi ;;
+    ubuntu) if (( HAS_SYSTEMD )) && ! detect_tpu; then min=24.04; else min=22.04; fi ;;
     debian) min=12 ;;
     *)
       if [[ $like == *" ubuntu "* || $like == *" debian "* ]]; then
@@ -289,6 +290,29 @@ install_tailscale() {
 # ----------------------------------------------------------------------------- GPU
 GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0
 
+TPU_TYPE=""; TPU_CHIPS=0; TPU_HBM_MB=0; TPU_OK=0
+detect_tpu() {         # Cloud TPU VM: metadata do GCE informa accelerator-type (ex.: v5litepod-4)
+  TPU_TYPE=""; TPU_CHIPS=0; TPU_HBM_MB=0
+  local t n=0
+  t=$(curl -fsS -m 2 -H 'Metadata-Flavor: Google' \
+      http://metadata.google.internal/computeMetadata/v1/instance/attributes/accelerator-type 2>/dev/null || true)
+  [[ $t =~ ^v[0-9] ]] || return 1
+  TPU_TYPE=$t
+  [[ $t =~ -([0-9]+)$ ]] && n=${BASH_REMATCH[1]}
+  case $t in            # número do tipo = chips (v5e/v6e/v7x) ou TensorCores (v2..v5p, 2 por chip)
+    v5litepod*|v5e*|v6e*|v7*) TPU_CHIPS=$n ;;
+    *)                        TPU_CHIPS=$(( n / 2 )) ;;
+  esac
+  case $t in            # HBM por chip
+    v5litepod*|v5e*) TPU_HBM_MB=16384 ;;
+    v6e*|v4*)        TPU_HBM_MB=32768 ;;
+    v5p*)            TPU_HBM_MB=97280 ;;
+    v7*)             TPU_HBM_MB=196608 ;;
+  esac
+  if (( TPU_CHIPS > 8 )); then warn "Slice $t é multi-host; este script usa só os chips deste host."; TPU_CHIPS=8; fi
+  return 0
+}
+
 ensure_nvidia_driver() {   # só verifica: nunca instala driver nem pede reboot
   nvidia-smi >/dev/null 2>&1 && return 0
   warn "GPU NVIDIA visível, mas nvidia-smi falhou (sem driver no host/imagem). Seguindo sem CUDA."
@@ -296,7 +320,14 @@ ensure_nvidia_driver() {   # só verifica: nunca instala driver nem pede reboot
 }
 
 test_gpu() {
-  GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0
+  GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0; TPU_OK=0
+  if detect_tpu; then
+    GPU_VENDOR=tpu; TPU_OK=1; GPU_COUNT=$TPU_CHIPS
+    GPU_VRAM_MB=$(( TPU_CHIPS * TPU_HBM_MB ))
+    log "Cloud TPU detectada: $TPU_TYPE  |  $TPU_CHIPS chip(s)  |  HBM total: $( (( GPU_VRAM_MB )) && human_mb "$GPU_VRAM_MB" || echo '?')"
+    ls -d /dev/accel* /dev/vfio/[0-9]* 2>/dev/null | sed 's/^/    dispositivo: /' || true
+    return 0
+  fi
   local pci
   pci=$(lspci 2>/dev/null | grep -Ei 'vga|3d controller|display controller' || true)
   if   nvidia-smi -L >/dev/null 2>&1 || grep -qi nvidia <<<"$pci"; then GPU_VENDOR=nvidia
@@ -545,25 +576,55 @@ stop_model() {
 # ----------------------------------------------------------------------------- vLLM
 deploy_vllm() {        # repo meta alias  -> define CTX
   local repo=$1 meta=$2 alias=$3
-  (( GPU_OK )) || die "vLLM precisa de GPU NVIDIA com driver funcionando."
+  (( GPU_OK || TPU_OK )) || die "vLLM precisa de GPU NVIDIA (driver ok) ou Cloud TPU."
+  local accel=cuda; (( TPU_OK )) && accel=tpu
 
   local size_mb; size_mb=$(meta_size_mb "$meta" '\.safetensors$')
-  log "Pesos safetensors: $(human_mb "$size_mb")  |  VRAM: $(human_mb "$GPU_VRAM_MB")"
-  if (( size_mb * 100 > GPU_VRAM_MB * 90 )); then
+  log "Pesos safetensors: $(human_mb "$size_mb")  |  memória do acelerador: $(human_mb "$GPU_VRAM_MB")"
+  if (( GPU_VRAM_MB > 0 && size_mb * 100 > GPU_VRAM_MB * 90 )); then
     warn "Os pesos ($(human_mb "$size_mb")) não cabem em ~90% da VRAM. Use uma versão quantizada (AWQ/GPTQ/FP8) ou um repo GGUF."
     confirm "Tentar mesmo assim?" n || return 1
   fi
   check_disk $(( size_mb + 12000 )) "$APP_DIR"
 
   install_uv
+  if [[ -x $VLLM_VENV/bin/vllm && $(cat "$VLLM_VENV/.accel" 2>/dev/null) != "$accel" ]]; then
+    rm -rf "$VLLM_VENV"     # venv feito para outro acelerador
+  fi
   if [[ ! -x $VLLM_VENV/bin/vllm ]]; then
-    step "Instalando vLLM (demora alguns minutos)"
+    step "Instalando vLLM para $accel (demora alguns minutos)"
     uv venv --python 3.12 "$VLLM_VENV"
-    uv pip install --python "$VLLM_VENV/bin/python" vllm --torch-backend=auto \
-      || { rm -rf "$VLLM_VENV"; die "vLLM não instalou em $ARCH. Use um repo GGUF (ou ENGINE=llamacpp)."; }
+    if [[ $accel == tpu ]]; then
+      # vllm-tpu = plugin tpu-inference; vllm-torchtpu = backend PyTorch (alternativa)
+      local pkg=${TPU_BACKEND:-vllm-tpu}
+      uv pip install --python "$VLLM_VENV/bin/python" "$pkg" \
+        || { warn "$pkg não instalou; tentando vllm-torchtpu."; uv pip install --python "$VLLM_VENV/bin/python" vllm-torchtpu; } \
+        || { rm -rf "$VLLM_VENV"; die "vLLM para TPU não instalou (vllm-tpu e vllm-torchtpu)."; }
+    else
+      uv pip install --python "$VLLM_VENV/bin/python" vllm --torch-backend=auto \
+        || { rm -rf "$VLLM_VENV"; die "vLLM não instalou em $ARCH. Use um repo GGUF (ou ENGINE=llamacpp)."; }
+    fi
+    echo "$accel" >"$VLLM_VENV/.accel"
   fi
   log "vLLM $("$VLLM_VENV/bin/python" -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo '?')"
 
+  if [[ $accel == tpu ]]; then
+    step "Teste da TPU"
+    "$VLLM_VENV/bin/python" - <<'PY' || warn "Teste da TPU falhou (veja acima); o vLLM vai tentar mesmo assim."
+from vllm.platforms import current_platform
+print(f"    vllm platform: {type(current_platform).__name__}")
+try:
+    import time, jax, jax.numpy as jnp
+    print(f"    jax devices: {jax.devices()}")
+    a = jnp.ones((4096, 4096), dtype=jnp.bfloat16); (a @ a).block_until_ready()
+    t = time.time()
+    for _ in range(20): b = a @ a
+    b.block_until_ready(); dt = time.time() - t
+    print(f"    matmul bf16 4096x4096 (1 chip): {20*2*4096**3/dt/1e12:.1f} TFLOPS")
+except ImportError:
+    print("    (jax ausente neste backend; pulando matmul)")
+PY
+  else
   step "Teste de compute na GPU (PyTorch)"
   "$VLLM_VENV/bin/python" - <<'PY' || die "PyTorch não conseguiu usar a GPU."
 import time, torch
@@ -579,6 +640,7 @@ for _ in range(20): a @ a
 torch.cuda.synchronize(); dt = time.time() - t
 print(f"    matmul fp16 {n}x{n}: {20*2*n**3/dt/1e12:.1f} TFLOPS")
 PY
+  fi
 
   step "Baixando $repo com hf download"
   ensure_hf_cli || die "vLLM precisa do CLI hf para baixar os pesos."
@@ -1001,9 +1063,10 @@ deploy_model() {       # deploy_model ORG/REPO[:QUANT]
 
   local engine=$ENGINE
   if [[ $engine == auto ]]; then
-    if   (( n_st > 0 && GPU_OK )); then engine=vllm
+    if   (( n_st > 0 && (GPU_OK || TPU_OK) )); then engine=vllm
     elif (( n_gguf > 0 ));         then engine=llamacpp
-    elif (( n_st > 0 ));           then die "Repo safetensors exige GPU NVIDIA (vLLM). Nesta máquina use um repo GGUF (procure '$(basename "$repo") GGUF' no HF)."
+      (( TPU_OK )) && warn "TPU não roda GGUF: vai rodar na CPU do host. Pra usar a TPU, cole um repo safetensors."
+    elif (( n_st > 0 ));           then die "Repo safetensors exige GPU NVIDIA ou TPU (vLLM). Nesta máquina use um repo GGUF (procure '$(basename "$repo") GGUF' no HF)."
     else die "Repo sem .safetensors nem .gguf."
     fi
   fi
