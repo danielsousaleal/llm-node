@@ -423,7 +423,8 @@ svc_start() {          # (re)inicia
     systemctl enable "$u.service" >/dev/null 2>&1; systemctl restart "$u.service"; return 0
   fi
   svc_stop "$u"; mkdir -p "$PID_DIR"
-  setsid nohup "$(svc_launcher "$u")" >>"$(svc_log "$u")" 2>&1 </dev/null &
+  # shellcheck disable=SC2016
+  setsid nohup bash -c '"$1"; echo "[llm-node] exit=$?"' _ "$(svc_launcher "$u")" >>"$(svc_log "$u")" 2>&1 </dev/null &
   echo $! >"$PID_DIR/$u.pid"
 }
 svc_alive() {
@@ -433,7 +434,10 @@ svc_alive() {
   [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null
 }
 svc_restarts()   { if (( HAS_SYSTEMD )); then systemctl show -p NRestarts --value "$1.service"; else echo 0; fi; }
-svc_killed_oom() { (( HAS_SYSTEMD )) && [[ $(systemctl show -p ExecMainStatus --value "$1.service") == 9 ]]; }
+svc_killed_oom() {
+  if (( HAS_SYSTEMD )); then [[ $(systemctl show -p ExecMainStatus --value "$1.service") == 9 ]]; return; fi
+  grep -q '\[llm-node\] exit=137' "$(svc_log "$1")" 2>/dev/null
+}
 svc_disable() {
   if (( HAS_SYSTEMD )); then systemctl disable --now "$1.service" >/dev/null 2>&1 || true; else svc_stop "$1"; fi
 }
@@ -591,63 +595,100 @@ PY
 }
 
 # ----------------------------------------------------------------------------- llama.cpp
-build_llamacpp_cuda() {
-  local nvcc cc src=$APP_DIR/llama.cpp-src
-  nvcc=$(command -v nvcc || true); [[ -z $nvcc && -x /usr/local/cuda/bin/nvcc ]] && nvcc=/usr/local/cuda/bin/nvcc
-  [[ -n $nvcc ]] || { warn "nvcc não encontrado (sem CUDA toolkit)."; return 1; }
-  apt-get install -y -qq cmake git build-essential >/dev/null
-  cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' .' || true)
+llama_ok() {           # llama_ok flavor : binário roda e (cuda) enxerga a GPU
+  LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --version >/dev/null 2>&1 || return 1
+  if [[ $1 == cuda ]]; then
+    local out
+    if out=$(LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --list-devices 2>&1); then
+      grep -qi cuda <<<"$out" || { warn "llama.cpp CUDA não listou GPU CUDA."; return 1; }
+    fi
+  fi
+  return 0
+}
+
+install_llamacpp_prebuilt() {   # flavor -> 0 se instalou
+  local flavor=$1 pat cpat="" maj rels found tag url curl_url tmp bin
+  case $flavor in
+    cpu)    pat='^llama-.*-bin-ubuntu-x64\.(zip|tar\.gz)$' ;;
+    vulkan) pat='^llama-.*-bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$' ;;
+    cuda)
+      maj=$(nvidia-smi 2>/dev/null | grep -oP 'CUDA Version:\s*\K[0-9]+' | head -n1 || true)
+      [[ -n $maj ]] || return 1
+      pat="^llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-x64\\.(zip|tar\\.gz)\$"
+      cpat="^cudart-llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-x64\\.(zip|tar\\.gz)\$" ;;
+  esac
+  # /releases/latest pode apontar pra release sem binários: pega a mais nova que TEM o asset
+  rels=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30") \
+    || { warn "GitHub API indisponível (rate limit?)."; return 1; }
+  found=$(jq -r --arg p "$pat" --arg c "$cpat" '
+    [ .[] | select(.draft | not)
+      | { tag: .tag_name,
+          m: ([.assets[] | select(.name | test($p)) | .browser_download_url][0]),
+          c: (if $c == "" then "" else ([.assets[] | select(.name | test($c)) | .browser_download_url][0]) end) }
+      | select(.m != null and .c != null) ] | first // empty | "\(.tag) \(.m) \(.c)"' <<<"$rels")
+  [[ -n $found ]] || { warn "Nenhuma release recente com asset '$pat'."; return 1; }
+  read -r tag url curl_url <<<"$found"
+  log "Release $tag: $(basename "$url")"
+  tmp=$(mktemp -d); mkdir -p "$tmp/x" "$tmp/c"
+  curl -fL --retry 3 --progress-bar -o "$tmp/pkg" "$url" || return 1
+  case $url in *.zip) unzip -q "$tmp/pkg" -d "$tmp/x" ;; *) tar -xzf "$tmp/pkg" -C "$tmp/x" ;; esac
+  if [[ -n $curl_url ]]; then
+    curl -fL --retry 3 --progress-bar -o "$tmp/cudart" "$curl_url" || return 1
+    case $curl_url in *.zip) unzip -q "$tmp/cudart" -d "$tmp/c" ;; *) tar -xzf "$tmp/cudart" -C "$tmp/c" ;; esac
+  fi
+  bin=$(find "$tmp/x" -type f -name llama-server | head -n1)
+  [[ -n $bin ]] || { warn "llama-server não está no pacote."; return 1; }
+  rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
+  cp -a "$(dirname "$bin")"/. "$LLAMA_DIR"/
+  find "$tmp/c" -name '*.so*' -exec cp -a {} "$LLAMA_DIR"/ \; 2>/dev/null || true
+  chmod +x "$LLAMA_DIR/llama-server"
+  echo "$flavor $tag prebuilt" >"$LLAMA_DIR/.build"
+  rm -rf "$tmp"
+  llama_ok "$flavor"
+}
+
+build_llamacpp() {     # flavor -> compila do código (fallback)
+  local flavor=$1 nvcc="" cc="" src=$APP_DIR/llama.cpp-src
+  local -a opts=(-DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF)
+  apt-get install -y -qq cmake git build-essential >/dev/null || return 1
+  case $flavor in
+    cuda)
+      nvcc=$(command -v nvcc || true); [[ -z $nvcc && -x /usr/local/cuda/bin/nvcc ]] && nvcc=/usr/local/cuda/bin/nvcc
+      [[ -n $nvcc ]] || { warn "nvcc não encontrado (sem CUDA toolkit)."; return 1; }
+      cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' .' || true)
+      opts+=(-DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="$nvcc")
+      [[ $cc =~ ^[0-9]+$ ]] && opts+=(-DCMAKE_CUDA_ARCHITECTURES="$cc") ;;
+    vulkan)
+      apt-get install -y -qq libvulkan-dev glslc >/dev/null || return 1
+      opts+=(-DGGML_VULKAN=ON) ;;
+    cpu) opts+=(-DGGML_NATIVE=ON) ;;
+  esac
+  step "Compilando llama.cpp ($flavor) do código — alguns minutos"
   rm -rf "$src"
   git clone --depth 1 https://github.com/ggml-org/llama.cpp "$src" || return 1
-  local -a opts=(-DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="$nvcc" -DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF)
-  [[ $cc =~ ^[0-9]+$ ]] && opts+=(-DCMAKE_CUDA_ARCHITECTURES="$cc")
   cmake -S "$src" -B "$src/build" "${opts[@]}" || return 1
   cmake --build "$src/build" --config Release -j"$(nproc)" --target llama-server || return 1
   [[ -x $src/build/bin/llama-server ]] || return 1
   rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
   cp -a "$src/build/bin/." "$LLAMA_DIR/"
-  echo "cuda $(git -C "$src" rev-parse --short HEAD) sm_${cc:-?}" >"$LLAMA_DIR/.build"
-  LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --version >/dev/null 2>&1
+  echo "$flavor $(git -C "$src" rev-parse --short HEAD) source" >"$LLAMA_DIR/.build"
+  llama_ok "$flavor"
 }
 
 install_llamacpp() {   # flavor: cuda|vulkan|cpu
   local flavor=$1
-  if [[ $flavor == cuda ]]; then
-    if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == cuda ]]; then
-      log "llama.cpp já instalado ($(cat "$LLAMA_DIR/.build"))"; return 0
-    fi
-    step "Compilando llama.cpp com CUDA (alguns minutos)"
-    if build_llamacpp_cuda; then log "llama.cpp CUDA pronto ($(cat "$LLAMA_DIR/.build"))"; return 0; fi
-    if (( VULKAN_OK )); then flavor=vulkan; else flavor=cpu; fi
-    warn "Build CUDA falhou; usando release prebuilt ($flavor)."
-  fi
-  if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == "$flavor" ]]; then
+  if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == "$flavor" ]] && llama_ok "$flavor"; then
     log "llama.cpp já instalado ($(cat "$LLAMA_DIR/.build"))"; return 0
   fi
-  step "Instalando llama.cpp ($flavor, release oficial)"
-  local api url pat tag tmp bin
-  api=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest) || die "GitHub API indisponível."
-  tag=$(jq -r .tag_name <<<"$api")
-  if [[ $flavor == vulkan ]]; then pat='bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$'; else pat='bin-ubuntu-x64\.(zip|tar\.gz)$'; fi
-  url=$(jq -r --arg p "$pat" '.assets[] | select(.name|test($p)) | .browser_download_url' <<<"$api" | head -n1)
-  [[ -n $url ]] || die "Release $tag do llama.cpp sem asset '$pat'. Veja https://github.com/ggml-org/llama.cpp/releases"
-  tmp=$(mktemp -d)
-  curl -fL --retry 3 --progress-bar -o "$tmp/pkg" "$url"
-  mkdir -p "$tmp/x"
-  case $url in
-    *.zip)    unzip -q "$tmp/pkg" -d "$tmp/x" ;;
-    *.tar.gz) tar -xzf "$tmp/pkg" -C "$tmp/x" ;;
-  esac
-  bin=$(find "$tmp/x" -type f -name llama-server | head -n1)
-  [[ -n $bin ]] || die "llama-server não encontrado no pacote $url"
-  rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
-  cp -a "$(dirname "$bin")"/. "$LLAMA_DIR"/
-  chmod +x "$LLAMA_DIR/llama-server"
-  echo "$flavor $tag" >"$LLAMA_DIR/.build"
-  rm -rf "$tmp"
-  LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --version >/dev/null 2>&1 \
-    || die "llama-server não executa (dependência faltando?). Rode: LD_LIBRARY_PATH=$LLAMA_DIR ldd $LLAMA_DIR/llama-server"
-  log "llama.cpp $tag ($flavor) instalado em $LLAMA_DIR"
+  step "Instalando llama.cpp ($flavor)"
+  if install_llamacpp_prebuilt "$flavor" || build_llamacpp "$flavor"; then
+    log "llama.cpp pronto: $(cat "$LLAMA_DIR/.build")"; return 0
+  fi
+  if [[ $flavor != cpu ]]; then
+    warn "llama.cpp $flavor falhou (prebuilt e build); caindo para CPU."
+    install_llamacpp cpu; return
+  fi
+  die "Não consegui instalar o llama.cpp (prebuilt e build falharam). Veja $RUN_LOG."
 }
 
 GGUF_MAIN=; GGUF_FILES=()
