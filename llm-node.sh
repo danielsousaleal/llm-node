@@ -85,6 +85,16 @@ warn() { printf '%s[!]%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
 die()  { printf '%s[x]%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
 step() { printf '\n%s==> %s%s\n' "$C_B" "$*" "$C_0"; }
 trap 'printf "%s[x]%s falhou na linha %s: %s\n" "$C_R" "$C_0" "$LINENO" "$BASH_COMMAND" >&2' ERR
+RUN_LOG=/var/log/llm-node/run.log
+on_exit() {
+  local rc=$?
+  (( rc == 0 )) && return 0
+  printf '\n%s[x]%s Saiu com código %s. Log completo: %s\n' "$C_R" "$C_0" "$rc" "$RUN_LOG" >&2
+  if (( HAS_TTY )) && [[ -n ${TMUX:-}${STY:-} ]]; then
+    printf 'Enter para fechar (senão o tmux some com a mensagem)... ' >/dev/tty
+    read -r _ <&3 || true
+  fi
+}
 
 # ----------------------------------------------------------------------------- entrada (funciona com curl | bash)
 HAS_TTY=0
@@ -128,9 +138,21 @@ install_uv() {
   log "Instalando uv"
   curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL=/usr/local/bin sh
 }
-ts_running() { command -v tailscale >/dev/null 2>&1 && tailscale status --json 2>/dev/null | jq -e '.BackendState=="Running"' >/dev/null 2>&1; }
-ts_ip()  { ts_running && tailscale ip -4 2>/dev/null | head -n1 || true; }
-ts_dns() { ts_running && tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//' || true; }
+TS_SOCKET="${TS_SOCKET:-}"
+ts() { if [[ -n $TS_SOCKET ]]; then tailscale --socket="$TS_SOCKET" "$@"; else tailscale "$@"; fi; }
+ts_reachable() { command -v tailscale >/dev/null 2>&1 && ts status --json >/dev/null 2>&1; }
+ts_state()   { ts status --json 2>/dev/null | jq -r '.BackendState // "?"' 2>/dev/null || echo "?"; }
+ts_running() { command -v tailscale >/dev/null 2>&1 && [[ $(ts_state) == Running ]]; }
+ts_ip()  { ts_running && ts ip -4 2>/dev/null | head -n1 || true; }
+ts_dns() { ts_running && ts status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//' || true; }
+detect_ts_socket() {     # tailscaled já rodando com --socket fora do padrão (ex.: túnel SSH do Colab)
+  [[ -n $TS_SOCKET ]] && return 0
+  local line re='-{1,2}socket[= ]([^ ]+)'
+  line=$(pgrep -a tailscaled 2>/dev/null | head -n1 || true)
+  [[ $line =~ $re ]] && TS_SOCKET=${BASH_REMATCH[1]}
+  [[ -z $TS_SOCKET ]] && TS_SOCKET=$(state_get TS_SOCKET)
+  return 0
+}
 
 usage() { sed -n '2,36p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "veja o cabeçalho do script"; }
 
@@ -176,39 +198,71 @@ install_node() {
 }
 
 ts_start_daemon() {
-  if (( HAS_SYSTEMD )); then systemctl enable --now tailscaled; return 0; fi
-  tailscale status >/dev/null 2>&1 && return 0
-  pgrep -x tailscaled >/dev/null 2>&1 && { sleep 2; return 0; }
-  mkdir -p /var/lib/tailscale /var/run/tailscale "$LOG_DIR"
+  if (( HAS_SYSTEMD )); then systemctl enable --now tailscaled; sleep 2; return 0; fi
+  detect_ts_socket
+  if ts_reachable; then
+    log "tailscaled já rodando${TS_SOCKET:+ (socket $TS_SOCKET)} — estado: $(ts_state)"
+    return 0
+  fi
+  local sock=/var/run/tailscale/tailscaled.sock state=/var/lib/tailscale port=41641
+  if pgrep -x tailscaled >/dev/null 2>&1; then
+    # existe outro tailscaled (que eu não consigo controlar): sobe um separado sem conflitar
+    warn "Há um tailscaled rodando cujo socket não encontrei; subindo uma instância separada."
+    sock=/var/run/llm-node-ts/tailscaled.sock; state=/var/lib/llm-node-ts; port=0
+  fi
+  mkdir -p "$state" "$(dirname "$sock")" "$LOG_DIR"
   # sem /dev/net/tun: netstack userspace; conexões que chegam pela tailnet vão pro localhost
-  setsid nohup tailscaled --tun=userspace-networking \
-    --state=/var/lib/tailscale/tailscaled.state --socket=/var/run/tailscale/tailscaled.sock \
+  setsid nohup tailscaled --tun=userspace-networking --port="$port" \
+    --state="$state/tailscaled.state" --socket="$sock" \
     >>"$LOG_DIR/tailscaled.log" 2>&1 </dev/null &
-  local i; for i in {1..20}; do tailscale status >/dev/null 2>&1 && break; [[ -S /var/run/tailscale/tailscaled.sock ]] && break; sleep 1; done
-  [[ -S /var/run/tailscale/tailscaled.sock ]] || die "tailscaled não subiu (veja $LOG_DIR/tailscaled.log)."
+  TS_SOCKET=$sock
+  local i; for i in {1..30}; do ts_reachable && break; sleep 1; done
+  ts_reachable || { tail -n 20 "$LOG_DIR/tailscaled.log" >&2; die "tailscaled não respondeu (log: $LOG_DIR/tailscaled.log)."; }
+  state_set TS_SOCKET "$TS_SOCKET"
+  log "tailscaled userspace no ar (socket $TS_SOCKET)"
 }
 
 install_tailscale() {
   if ! command -v tailscale >/dev/null 2>&1; then
-    curl -fsSL https://tailscale.com/install.sh | sh
+    curl -fsSL https://tailscale.com/install.sh | sh || warn "install.sh retornou erro; conferindo binários..."
+    command -v tailscale >/dev/null 2>&1 && command -v tailscaled >/dev/null 2>&1 \
+      || die "Tailscale não instalou (sem binário tailscale/tailscaled)."
   fi
   ts_start_daemon
   if ts_running; then
     log "Tailscale já conectado: $(ts_dns) ($(ts_ip))"
     return 0
   fi
-  local key=${TS_AUTHKEY:-}
-  [[ -z $key ]] && key=$(ask_secret "Tailscale auth key (tskey-auth-...), Enter para pular: ")
-  if [[ -z $key ]]; then
-    warn "Sem auth key: login do Tailscale pulado. Depois rode: sudo tailscale up"
-    return 0
-  fi
-  local -a args=(--authkey="$key" --reset)
-  [[ -n ${TS_HOSTNAME:-} ]] && args+=(--hostname="$TS_HOSTNAME")
-  (( HAS_SYSTEMD )) || args+=(--accept-dns=false)
-  tailscale up "${args[@]}"
-  ts_running || die "tailscale up não conectou (veja: tailscale status)."
-  log "Conectado na tailnet: $(ts_dns) ($(ts_ip))"
+  local key=${TS_AUTHKEY:-} try out i
+  for try in 1 2 3; do
+    [[ -z $key ]] && key=$(ask_secret "Tailscale auth key (tskey-auth-...), Enter para pular: ")
+    key=$(tr -d '[:space:]' <<<"$key")
+    if [[ -z $key ]]; then
+      warn "Sem auth key: login do Tailscale pulado. Depois rode: tailscale${TS_SOCKET:+ --socket=$TS_SOCKET} up --authkey=..."
+      return 0
+    fi
+    if [[ $key != tskey-* ]]; then
+      warn "Isso não parece uma auth key (precisa começar com 'tskey-'). Tente de novo."
+      key=; continue
+    fi
+    local -a args=(--authkey="$key" --reset)
+    [[ -n ${TS_HOSTNAME:-} ]] && args+=(--hostname="$TS_HOSTNAME")
+    (( HAS_SYSTEMD )) || args+=(--accept-dns=false)
+    log "tailscale up (tentativa $try/3)..."
+    if out=$(timeout 90 tailscale ${TS_SOCKET:+--socket="$TS_SOCKET"} up "${args[@]}" 2>&1); then
+      for i in {1..15}; do ts_running && break; sleep 1; done
+    fi
+    if ts_running; then
+      log "Conectado na tailnet: $(ts_dns) ($(ts_ip))"
+      return 0
+    fi
+    warn "tailscale up falhou. Saída do tailscale:"
+    printf '%s\n' "${out:-<vazia / timeout de 90s>}" | sed 's/^/      /' >&2
+    warn "Estado do daemon: $(ts_state). Log do daemon: $LOG_DIR/tailscaled.log"
+    key=; TS_AUTHKEY=
+  done
+  warn "Seguindo SEM Tailscale (o resto continua). Corrija a key e rode o script com --base."
+  return 0
 }
 
 # ----------------------------------------------------------------------------- GPU
@@ -977,7 +1031,10 @@ main() {
   require_root
   check_os
   mkdir -p "$STATE_DIR" "$APP_DIR" "$LOG_DIR"; chmod 700 "$STATE_DIR"
-  log "llm-node $SCRIPT_VERSION"
+  exec > >(tee -a "$RUN_LOG") 2>&1     # tudo também vai pro log (keys digitadas não passam por aqui)
+  trap on_exit EXIT
+  log "llm-node $SCRIPT_VERSION  ($(date -Is))  log: $RUN_LOG"
+  detect_ts_socket
 
   case $mode in
     info) print_info; exit 0 ;;
