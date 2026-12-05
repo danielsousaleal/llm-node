@@ -1,0 +1,913 @@
+#!/usr/bin/env bash
+# =============================================================================
+# llm-node.sh  —  Ubuntu 24.04+
+#
+#  1ª execução : apt update/upgrade, Node.js LTS, Tailscale (login com auth key),
+#                teste da GPU e, SE você quiser, sobe um modelo do Hugging Face.
+#  Execuções seguintes : detecta que o base já foi feito e vai direto pro modelo
+#                (use --base para refazer apt/node/tailscale).
+#
+#  Modelo:
+#    repo safetensors + GPU NVIDIA  -> vLLM
+#    repo GGUF (qualquer máquina)   -> llama.cpp (Vulkan em NVIDIA/AMD/Intel, ou CPU)
+#  Na frente fica o gateway LiteLLM com API key, expondo:
+#    API OpenAI    : http://HOST:4000/v1/chat/completions
+#    API Anthropic : http://HOST:4000/v1/messages   (é isso que o Claude Code usa)
+#  Contexto máximo é detectado sozinho (reduz automaticamente se não couber na memória).
+#
+#  Uso:
+#    curl -fsSL https://raw.githubusercontent.com/USER/REPO/main/llm-node.sh | sudo bash
+#    curl -fsSL .../llm-node.sh | sudo TS_AUTHKEY=tskey-auth-xxx bash
+#    curl -fsSL .../llm-node.sh | sudo bash -s -- --model Qwen/Qwen3-8B
+#    sudo bash llm-node.sh [--base] [--model ORG/REPO[:QUANT]] [--info] [--stop] [--help]
+#
+#  Variáveis opcionais:
+#    TS_AUTHKEY  TS_HOSTNAME  HF_MODEL  HF_TOKEN  ENGINE=auto|vllm|llamacpp
+#    MAX_CTX (força contexto)  TOOL_PARSER  REASONING_PARSER (vLLM)  NGL (llama.cpp)
+#    GATEWAY_PORT=4000  BIND_ADDR=0.0.0.0  BACKEND_PORT=18080  GPU_MEM_UTIL=0.90
+#    ASSUME_YES=1 (responde "sim" pra tudo)
+# =============================================================================
+set -Eeuo pipefail
+
+SCRIPT_VERSION="1.0.0"
+
+GATEWAY_PORT="${GATEWAY_PORT:-}"
+BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
+BACKEND_PORT="${BACKEND_PORT:-18080}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
+ENGINE="${ENGINE:-auto}"
+MAX_CTX="${MAX_CTX:-}"
+TOOL_PARSER="${TOOL_PARSER:-}"
+REASONING_PARSER="${REASONING_PARSER:-}"
+NGL="${NGL:-999}"
+ASSUME_YES="${ASSUME_YES:-0}"
+
+STATE_DIR=/etc/llm-node
+STATE_FILE=$STATE_DIR/state.env
+HF_ENV=$STATE_DIR/hf.env
+GW_ENV=$STATE_DIR/gateway.env
+GW_CONF=$STATE_DIR/litellm.yaml
+CONNECT_FILE=$STATE_DIR/connect.txt
+APP_DIR=/opt/llm-node
+MODELS_DIR=$APP_DIR/models
+HF_HOME_DIR=$APP_DIR/hf
+VLLM_VENV=$APP_DIR/vllm-venv
+GW_VENV=$APP_DIR/gateway-venv
+LLAMA_DIR=$APP_DIR/llama.cpp
+LAUNCHER=$APP_DIR/run-backend.sh
+LOG_DIR=/var/log/llm-node
+BACKEND_LOG=$LOG_DIR/backend.log
+GATEWAY_LOG=$LOG_DIR/gateway.log
+
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1
+
+# ----------------------------------------------------------------------------- saída
+if [[ -t 1 ]]; then C_G=$'\e[32m'; C_Y=$'\e[33m'; C_R=$'\e[31m'; C_B=$'\e[1;36m'; C_0=$'\e[0m'
+else C_G=; C_Y=; C_R=; C_B=; C_0=; fi
+log()  { printf '%s[+]%s %s\n' "$C_G" "$C_0" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()  { printf '%s[x]%s %s\n' "$C_R" "$C_0" "$*" >&2; exit 1; }
+step() { printf '\n%s==> %s%s\n' "$C_B" "$*" "$C_0"; }
+trap 'printf "%s[x]%s falhou na linha %s: %s\n" "$C_R" "$C_0" "$LINENO" "$BASH_COMMAND" >&2' ERR
+
+# ----------------------------------------------------------------------------- entrada (funciona com curl | bash)
+HAS_TTY=0
+if [[ -r /dev/tty ]] && ( : </dev/tty ) 2>/dev/null; then exec 3</dev/tty; HAS_TTY=1; fi
+
+ask() {            # ask "pergunta" [padrão]
+  local prompt=$1 def=${2-} ans=
+  if (( HAS_TTY )); then printf '%s' "$prompt" >/dev/tty; IFS= read -r ans <&3 || ans=; fi
+  printf '%s' "${ans:-$def}"
+}
+ask_secret() {     # não ecoa
+  local prompt=$1 ans=
+  if (( HAS_TTY )); then printf '%s' "$prompt" >/dev/tty; IFS= read -rs ans <&3 || ans=; printf '\n' >/dev/tty; fi
+  printf '%s' "$ans"
+}
+confirm() {        # confirm "pergunta" [s|n]
+  local def=${2:-n} hint a
+  [[ $ASSUME_YES == 1 ]] && return 0
+  [[ $def == s ]] && hint="S/n" || hint="s/N"
+  a=$(ask "$1 [$hint] " "$def")
+  [[ $a =~ ^[sSyY] ]]
+}
+
+# ----------------------------------------------------------------------------- estado
+state_get() { [[ -f $STATE_FILE ]] && grep -E "^$1=" "$STATE_FILE" | tail -n1 | cut -d= -f2- || true; }
+state_set() {
+  mkdir -p "$STATE_DIR"; touch "$STATE_FILE"; chmod 600 "$STATE_FILE"
+  sed -i "/^$1=/d" "$STATE_FILE"; printf '%s=%s\n' "$1" "$2" >>"$STATE_FILE"
+}
+
+# ----------------------------------------------------------------------------- utilidades
+human_mb() { awk -v m="$1" 'BEGIN{ if (m>=1024) printf "%.1f GB", m/1024; else printf "%d MB", m }'; }
+check_disk() {     # check_disk MB_necessários caminho
+  local need=$1 path=$2 free
+  mkdir -p "$path"
+  free=$(df -Pm "$path" | awk 'NR==2{print $4}')
+  (( free > need + 2048 )) || die "Espaço insuficiente em $path: livre $(human_mb "$free"), precisa ~$(human_mb $((need + 2048)))."
+}
+install_uv() {
+  command -v uv >/dev/null 2>&1 && return 0
+  log "Instalando uv"
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL=/usr/local/bin sh
+}
+ts_running() { command -v tailscale >/dev/null 2>&1 && tailscale status --json 2>/dev/null | jq -e '.BackendState=="Running"' >/dev/null 2>&1; }
+ts_ip()  { ts_running && tailscale ip -4 2>/dev/null | head -n1 || true; }
+ts_dns() { ts_running && tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//' || true; }
+
+usage() { sed -n '2,36p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "veja o cabeçalho do script"; }
+
+# ----------------------------------------------------------------------------- pré-checagens
+require_root() {
+  [[ $EUID -eq 0 ]] || die "Rode como root:  curl -fsSL <url-raw> | sudo bash   ou   sudo bash llm-node.sh"
+}
+check_os() {
+  [[ -f /etc/os-release ]] || die "Sem /etc/os-release."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  [[ ${ID:-} == ubuntu ]] || die "Feito para Ubuntu (detectado: ${ID:-?})."
+  dpkg --compare-versions "${VERSION_ID:-0}" ge 24.04 || die "Precisa Ubuntu 24.04+ (detectado: ${VERSION_ID:-?})."
+  [[ $(uname -m) == x86_64 ]] || warn "Arquitetura $(uname -m): vLLM/llama.cpp prebuilt aqui assumem x86_64."
+}
+
+# =============================================================================
+# BASE
+# =============================================================================
+apt_base() {
+  apt-get update
+  apt-get -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold full-upgrade
+  apt-get install -y curl ca-certificates gnupg jq git pciutils unzip tar openssl \
+    python3 python3-venv build-essential libgomp1 lsb-release
+  apt-get -y autoremove
+}
+
+install_node() {
+  curl -fsSL https://deb.nodesource.com/setup_lts.x -o /tmp/nodesource_setup.sh
+  bash /tmp/nodesource_setup.sh
+  apt-get install -y nodejs
+  log "node $(node -v)  |  npm $(npm -v)"
+}
+
+install_tailscale() {
+  if ! command -v tailscale >/dev/null 2>&1; then
+    curl -fsSL https://tailscale.com/install.sh | sh
+  fi
+  systemctl enable --now tailscaled
+  if ts_running; then
+    log "Tailscale já conectado: $(ts_dns) ($(ts_ip))"
+    return 0
+  fi
+  local key=${TS_AUTHKEY:-}
+  [[ -z $key ]] && key=$(ask_secret "Tailscale auth key (tskey-auth-...), Enter para pular: ")
+  if [[ -z $key ]]; then
+    warn "Sem auth key: login do Tailscale pulado. Depois rode: sudo tailscale up"
+    return 0
+  fi
+  local -a args=(--authkey="$key" --reset)
+  [[ -n ${TS_HOSTNAME:-} ]] && args+=(--hostname="$TS_HOSTNAME")
+  tailscale up "${args[@]}"
+  ts_running || die "tailscale up não conectou (veja: tailscale status)."
+  log "Conectado na tailnet: $(ts_dns) ($(ts_ip))"
+}
+
+# ----------------------------------------------------------------------------- GPU
+GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0
+
+ensure_nvidia_driver() {
+  nvidia-smi >/dev/null 2>&1 && return 0
+  warn "GPU NVIDIA detectada, mas o driver não está funcionando (nvidia-smi falhou)."
+  if confirm "Instalar o driver recomendado (ubuntu-drivers) agora? Vai exigir reboot." s; then
+    apt-get install -y ubuntu-drivers-common
+    ubuntu-drivers install
+    state_set NEED_REBOOT 1
+    warn "Driver instalado. Reinicie (sudo reboot) e rode o mesmo comando de novo."
+  fi
+  return 1
+}
+
+test_gpu() {
+  GPU_VENDOR=none; GPU_OK=0; GPU_COUNT=0; GPU_VRAM_MB=0; VULKAN_OK=0
+  local pci
+  pci=$(lspci 2>/dev/null | grep -Ei 'vga|3d controller|display controller' || true)
+  if   grep -qi nvidia <<<"$pci"; then GPU_VENDOR=nvidia
+  elif grep -Eqi 'amd/ati|advanced micro' <<<"$pci"; then GPU_VENDOR=amd
+  elif grep -qi intel <<<"$pci"; then GPU_VENDOR=intel
+  fi
+  [[ -n $pci ]] && sed 's/^/    /' <<<"$pci"
+  log "Fabricante detectado: $GPU_VENDOR"
+
+  case $GPU_VENDOR in
+    nvidia)
+      if ensure_nvidia_driver; then
+        GPU_OK=1
+        nvidia-smi --query-gpu=index,name,memory.total,driver_version,temperature.gpu --format=csv,noheader | sed 's/^/    GPU /'
+        GPU_COUNT=$(nvidia-smi -L | wc -l)
+        GPU_VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | awk '{s+=$1} END{print s+0}')
+      fi ;;
+    amd)
+      local f
+      for f in /sys/class/drm/card*/device/mem_info_vram_total; do
+        [[ -r $f ]] && GPU_VRAM_MB=$(( GPU_VRAM_MB + $(cat "$f") / 1048576 ))
+      done
+      GPU_COUNT=1 ;;
+    intel) GPU_COUNT=1 ;;
+  esac
+
+  if [[ $GPU_VENDOR != none ]]; then
+    apt-get install -y -qq mesa-vulkan-drivers vulkan-tools libvulkan1 >/dev/null 2>&1 || warn "Falha ao instalar pacotes Vulkan."
+    local vk
+    vk=$(vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|deviceType' || true)
+    if grep -Eq 'PHYSICAL_DEVICE_TYPE_(DISCRETE|INTEGRATED)_GPU' <<<"$vk"; then
+      VULKAN_OK=1
+      grep deviceName <<<"$vk" | sed 's/^ */    Vulkan: /'
+    else
+      warn "Vulkan não enxerga a GPU (só CPU/llvmpipe)."
+    fi
+  fi
+  (( GPU_VRAM_MB > 0 )) && log "VRAM total: $(human_mb "$GPU_VRAM_MB")  |  CUDA ok: $GPU_OK  |  Vulkan ok: $VULKAN_OK"
+  [[ $GPU_VENDOR == none ]] && log "Sem GPU dedicada: modelos GGUF rodam na CPU (RAM: $(free -m | awk '/Mem:/{print $2}') MB)."
+  return 0
+}
+
+base_phase() {
+  step "1/4  Atualizando pacotes";  apt_base
+  step "2/4  Node.js LTS";          install_node
+  step "3/4  Tailscale";            install_tailscale
+  step "4/4  GPU";                  test_gpu
+  state_set BASE_DONE 1
+  state_set BASE_DATE "$(date -Is)"
+  [[ -f /var/run/reboot-required ]] && warn "O sistema pede reboot (kernel/libs atualizados)."
+  return 0
+}
+
+# =============================================================================
+# MODELO
+# =============================================================================
+load_hf_token() {
+  if [[ -z ${HF_TOKEN:-} && -f $HF_ENV ]]; then
+    HF_TOKEN=$(grep -E '^HF_TOKEN=' "$HF_ENV" | cut -d= -f2- || true)
+  fi
+}
+save_hf_token() {
+  mkdir -p "$STATE_DIR"
+  printf 'HF_TOKEN=%s\n' "$HF_TOKEN" >"$HF_ENV"; chmod 600 "$HF_ENV"
+}
+hf_auth_args() { [[ -n ${HF_TOKEN:-} ]] && printf '%s\n' -H "Authorization: Bearer $HF_TOKEN"; return 0; }
+
+hf_api() {         # hf_api repo arquivo_saida -> imprime http code
+  local -a h; mapfile -t h < <(hf_auth_args)
+  curl -sS -o "$2" -w '%{http_code}' "${h[@]}" "https://huggingface.co/api/models/$1?blobs=true" || echo 000
+}
+meta_size_mb() {   # meta regex -> MB
+  jq -r --arg re "$2" '[.siblings[] | select(.rfilename|test($re)) | (.lfs.size // .size // 0)] | add // 0 | ./1048576 | floor' "$1"
+}
+meta_file_size() { jq -r --arg f "$2" '.siblings[] | select(.rfilename==$f) | (.lfs.size // .size // 0)' "$1"; }
+
+download_hf_file() {   # repo arquivo destino tamanho_esperado
+  local repo=$1 f=$2 dest=$3 exp=${4:-0}
+  if [[ -f $dest ]] && (( exp > 0 )) && [[ $(stat -c %s "$dest") == "$exp" ]]; then
+    log "Já baixado: $f"; return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  local -a h; mapfile -t h < <(hf_auth_args)
+  log "Baixando $f"
+  curl -fL --retry 5 --retry-delay 5 -C - --progress-bar "${h[@]}" -o "$dest.part" \
+    "https://huggingface.co/$repo/resolve/main/$f"
+  mv -f "$dest.part" "$dest"
+}
+
+guess_tool_parser() {  # heurística por nome; sobrescreva com TOOL_PARSER=...
+  local m=${1,,}
+  case $m in
+    *qwen3-coder*|*qwen3coder*)                       echo qwen3_coder ;;
+    *qwen*|*qwq*)                                     echo hermes ;;
+    *llama-4*|*llama4*)                               echo llama4_pythonic ;;
+    *llama*)                                          echo llama3_json ;;
+    *mistral*|*devstral*|*magistral*|*ministral*)     echo mistral ;;
+    *deepseek-v3.1*)                                  echo deepseek_v31 ;;
+    *deepseek*)                                       echo deepseek_v3 ;;
+    *kimi-k2*)                                        echo kimi_k2 ;;
+    *glm-4.5*|*glm-4.6*)                              echo glm45 ;;
+    *gpt-oss*)                                        echo openai ;;
+    *)                                                echo hermes ;;
+  esac
+}
+guess_reasoning_parser() {
+  local m=${1,,}
+  case $m in
+    *qwen3-coder*|*instruct-2507*|*qwen3*instruct*)   echo "" ;;
+    *qwen3*|*qwq*)                                    echo qwen3 ;;
+    *deepseek-r1*)                                    echo deepseek_r1 ;;
+    *)                                                echo "" ;;
+  esac
+}
+
+write_launcher() {     # write_launcher "linha extra de env" cmd args...
+  local extra=$1; shift
+  {
+    echo '#!/usr/bin/env bash'
+    echo '# gerado por llm-node.sh — não editar à mão'
+    printf 'export HF_HOME=%q\n' "$HF_HOME_DIR"
+    [[ -n $extra ]] && echo "$extra"
+    printf 'exec'; printf ' %q' "$@"; echo
+  } >"$LAUNCHER"
+  chmod 755 "$LAUNCHER"
+}
+
+write_units() {
+  mkdir -p "$LOG_DIR"
+  cat >/etc/systemd/system/llm-backend.service <<EOF
+[Unit]
+Description=LLM backend (vLLM / llama.cpp) - llm-node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-$HF_ENV
+ExecStart=$LAUNCHER
+Restart=on-failure
+RestartSec=15
+LimitNOFILE=65535
+StandardOutput=append:$BACKEND_LOG
+StandardError=append:$BACKEND_LOG
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  cat >/etc/systemd/system/llm-gateway.service <<EOF
+[Unit]
+Description=LLM gateway (LiteLLM: API OpenAI + Anthropic) - llm-node
+After=network-online.target llm-backend.service tailscaled.service
+Wants=network-online.target llm-backend.service
+
+[Service]
+Type=simple
+EnvironmentFile=$GW_ENV
+ExecStart=$GW_VENV/bin/litellm --config $GW_CONF --host $BIND_ADDR --port $GATEWAY_PORT
+Restart=always
+RestartSec=5
+StandardOutput=append:$GATEWAY_LOG
+StandardError=append:$GATEWAY_LOG
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+}
+
+wait_up() {            # wait_up url timeout_s unit log [header]
+  local url=$1 to=$2 unit=$3 lg=$4 hdr=${5:-} t=0 r0
+  local -a h=(); [[ -n $hdr ]] && h=(-H "$hdr")
+  r0=$(systemctl show -p NRestarts --value "$unit")
+  while (( t < to )); do
+    curl -fsS -m 5 "${h[@]}" "$url" >/dev/null 2>&1 && return 0
+    if [[ $(systemctl show -p NRestarts --value "$unit") != "$r0" ]] || ! systemctl is-active --quiet "$unit"; then
+      return 1
+    fi
+    sleep 5; t=$(( t + 5 ))
+    (( t % 30 == 0 )) && printf '    ... %4ss | %s\n' "$t" "$(tail -n1 "$lg" 2>/dev/null | tr -d '\r' | cut -c1-110)"
+  done
+  return 2
+}
+
+stop_model() {
+  systemctl disable --now llm-gateway.service llm-backend.service >/dev/null 2>&1 || true
+  state_set MODEL_ACTIVE 0
+  log "Modelo e gateway parados."
+}
+
+# ----------------------------------------------------------------------------- vLLM
+deploy_vllm() {        # repo meta alias  -> define CTX
+  local repo=$1 meta=$2 alias=$3
+  (( GPU_OK )) || die "vLLM precisa de GPU NVIDIA com driver funcionando."
+
+  local size_mb; size_mb=$(meta_size_mb "$meta" '\.safetensors$')
+  log "Pesos safetensors: $(human_mb "$size_mb")  |  VRAM: $(human_mb "$GPU_VRAM_MB")"
+  if (( size_mb * 100 > GPU_VRAM_MB * 90 )); then
+    warn "Os pesos ($(human_mb "$size_mb")) não cabem em ~90% da VRAM. Use uma versão quantizada (AWQ/GPTQ/FP8) ou um repo GGUF."
+    confirm "Tentar mesmo assim?" n || return 1
+  fi
+  check_disk $(( size_mb + 12000 )) "$APP_DIR"
+
+  install_uv
+  if [[ ! -x $VLLM_VENV/bin/vllm ]]; then
+    step "Instalando vLLM (demora alguns minutos)"
+    uv venv --python 3.12 "$VLLM_VENV"
+    uv pip install --python "$VLLM_VENV/bin/python" vllm --torch-backend=auto
+  fi
+  log "vLLM $("$VLLM_VENV/bin/python" -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo '?')"
+
+  step "Teste de compute na GPU (PyTorch)"
+  "$VLLM_VENV/bin/python" - <<'PY' || die "PyTorch não conseguiu usar a GPU."
+import time, torch
+assert torch.cuda.is_available(), "torch.cuda.is_available() == False"
+for i in range(torch.cuda.device_count()):
+    p = torch.cuda.get_device_properties(i)
+    print(f"    cuda:{i} {p.name}  {p.total_memory/2**30:.1f} GiB  sm_{p.major}{p.minor}")
+n = 4096
+a = torch.randn(n, n, device="cuda", dtype=torch.float16)
+for _ in range(3): a @ a
+torch.cuda.synchronize(); t = time.time()
+for _ in range(20): a @ a
+torch.cuda.synchronize(); dt = time.time() - t
+print(f"    matmul fp16 {n}x{n}: {20*2*n**3/dt/1e12:.1f} TFLOPS")
+PY
+
+  step "Baixando $repo"
+  HF_HOME=$HF_HOME_DIR HF_TOKEN=${HF_TOKEN:-} "$VLLM_VENV/bin/python" - "$repo" <<'PY'
+import sys
+from huggingface_hub import snapshot_download
+p = snapshot_download(sys.argv[1], allow_patterns=[
+    "*.json", "*.safetensors", "*.model", "*.txt", "*.jinja", "*.tiktoken", "*.py", "tokenizer*"])
+print("    ->", p)
+PY
+
+  local tp=1
+  case $GPU_COUNT in 2|4|8) tp=$GPU_COUNT ;; esac
+  local tparser=${TOOL_PARSER:-$(guess_tool_parser "$repo")}
+  local rparser=${REASONING_PARSER:-$(guess_reasoning_parser "$repo")}
+  log "tensor-parallel=$tp  tool-parser=$tparser  reasoning-parser=${rparser:-nenhum} (heurística por nome)"
+
+  local ctx=$MAX_CTX attempt est
+  for attempt in 1 2 3 4 5; do
+    local -a cmd=("$VLLM_VENV/bin/vllm" serve "$repo"
+      --served-model-name "$alias" --host 127.0.0.1 --port "$BACKEND_PORT"
+      --gpu-memory-utilization "$GPU_MEM_UTIL" --tensor-parallel-size "$tp"
+      --enable-auto-tool-choice --tool-call-parser "$tparser")
+    [[ -n $rparser ]] && cmd+=(--reasoning-parser "$rparser")
+    [[ -n $ctx ]] && cmd+=(--max-model-len "$ctx")
+    write_launcher "" "${cmd[@]}"
+    : >"$BACKEND_LOG"
+    systemctl enable llm-backend.service >/dev/null 2>&1
+    systemctl restart llm-backend.service
+    log "Subindo vLLM (tentativa $attempt, contexto: ${ctx:-máximo do modelo})"
+    if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 2400 llm-backend.service "$BACKEND_LOG"; then
+      CTX=$(curl -fsS "http://127.0.0.1:$BACKEND_PORT/v1/models" | jq -r '.data[0].max_model_len // empty')
+      CTX=${CTX:-${ctx:-0}}
+      log "vLLM no ar. Contexto efetivo: $CTX tokens"
+      return 0
+    fi
+    systemctl stop llm-backend.service
+    est=$(grep -oP 'estimated maximum model length is \K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
+    [[ -z $est ]] && est=$(grep -oP 'stored in KV cache \(\K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
+    if [[ -n $est ]]; then
+      ctx=$(( est / 1024 * 1024 ))
+      (( ctx >= 2048 )) || die "Sobra VRAM para menos de 2048 tokens de contexto. Modelo grande demais para esta GPU."
+      warn "Contexto máximo não cabe no KV cache; refazendo com $ctx tokens."
+      continue
+    fi
+    tail -n 40 "$BACKEND_LOG" >&2
+    if grep -qiE 'out of memory|OutOfMemoryError' "$BACKEND_LOG"; then
+      die "Sem VRAM para os pesos. Use versão quantizada (AWQ/GPTQ/FP8) ou GGUF."
+    fi
+    die "vLLM falhou ao subir (log completo: $BACKEND_LOG)."
+  done
+  die "vLLM não subiu após várias reduções de contexto."
+}
+
+# ----------------------------------------------------------------------------- llama.cpp
+install_llamacpp() {   # flavor: vulkan|cpu
+  local flavor=$1
+  if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == "$flavor" ]]; then
+    log "llama.cpp já instalado ($(cat "$LLAMA_DIR/.build"))"; return 0
+  fi
+  step "Instalando llama.cpp ($flavor, release oficial)"
+  local api url pat tag tmp bin
+  api=$(curl -fsSL https://api.github.com/repos/ggml-org/llama.cpp/releases/latest) || die "GitHub API indisponível."
+  tag=$(jq -r .tag_name <<<"$api")
+  if [[ $flavor == vulkan ]]; then pat='bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$'; else pat='bin-ubuntu-x64\.(zip|tar\.gz)$'; fi
+  url=$(jq -r --arg p "$pat" '.assets[] | select(.name|test($p)) | .browser_download_url' <<<"$api" | head -n1)
+  [[ -n $url ]] || die "Release $tag do llama.cpp sem asset '$pat'. Veja https://github.com/ggml-org/llama.cpp/releases"
+  tmp=$(mktemp -d)
+  curl -fL --retry 3 --progress-bar -o "$tmp/pkg" "$url"
+  mkdir -p "$tmp/x"
+  case $url in
+    *.zip)    unzip -q "$tmp/pkg" -d "$tmp/x" ;;
+    *.tar.gz) tar -xzf "$tmp/pkg" -C "$tmp/x" ;;
+  esac
+  bin=$(find "$tmp/x" -type f -name llama-server | head -n1)
+  [[ -n $bin ]] || die "llama-server não encontrado no pacote $url"
+  rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
+  cp -a "$(dirname "$bin")"/. "$LLAMA_DIR"/
+  chmod +x "$LLAMA_DIR/llama-server"
+  echo "$flavor $tag" >"$LLAMA_DIR/.build"
+  rm -rf "$tmp"
+  LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --version >/dev/null 2>&1 \
+    || die "llama-server não executa (dependência faltando?). Rode: LD_LIBRARY_PATH=$LLAMA_DIR ldd $LLAMA_DIR/llama-server"
+  log "llama.cpp $tag ($flavor) instalado em $LLAMA_DIR"
+}
+
+GGUF_MAIN=; GGUF_FILES=()
+pick_gguf() {          # meta quant
+  local meta=$1 quant=$2 e q i sel
+  local -a all entries=() cand=()
+  mapfile -t all < <(jq -r '.siblings[].rfilename | select(test("\\.gguf$")) | select(test("mmproj";"i")|not)' "$meta")
+  (( ${#all[@]} )) || die "Repo sem arquivos .gguf utilizáveis."
+  for e in "${all[@]}"; do
+    if [[ $e =~ -[0-9]{5}-of-[0-9]{5}\.gguf$ ]]; then
+      [[ $e =~ -00001-of-[0-9]{5}\.gguf$ ]] && entries+=("$e")
+    else entries+=("$e"); fi
+  done
+  if [[ -n $quant ]]; then
+    for e in "${entries[@]}"; do [[ ${e^^} == *"${quant^^}"* ]] && cand+=("$e"); done
+    if (( ! ${#cand[@]} )); then
+      warn "Quant '$quant' não encontrado. Disponíveis:"; printf '    %s\n' "${entries[@]}" >&2; exit 1
+    fi
+  else
+    for q in Q4_K_M Q4_K_S Q5_K_M IQ4_XS Q4_0 Q6_K Q8_0; do
+      for e in "${entries[@]}"; do [[ ${e^^} == *"$q"* ]] && cand+=("$e"); done
+      (( ${#cand[@]} )) && break
+    done
+    (( ${#cand[@]} )) || cand=("${entries[@]}")
+  fi
+  GGUF_MAIN=${cand[0]}
+  if (( ${#cand[@]} > 1 && HAS_TTY )); then
+    echo "Vários arquivos GGUF compatíveis:" >/dev/tty
+    for i in "${!cand[@]}"; do
+      printf '  %d) %s (%s)\n' $(( i + 1 )) "${cand[i]}" "$(human_mb $(( $(meta_file_size "$meta" "${cand[i]}") / 1048576 )))" >/dev/tty
+    done
+    sel=$(ask "Escolha [1]: " 1)
+    [[ $sel =~ ^[0-9]+$ ]] && (( sel >= 1 && sel <= ${#cand[@]} )) && GGUF_MAIN=${cand[sel-1]}
+  fi
+  GGUF_FILES=()
+  if [[ $GGUF_MAIN =~ ^(.*)-00001-of-([0-9]{5})\.gguf$ ]]; then
+    local pre=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
+    for e in "${all[@]}"; do [[ $e == "$pre"-?????-of-"$n".gguf ]] && GGUF_FILES+=("$e"); done
+  else
+    GGUF_FILES=("$GGUF_MAIN")
+  fi
+}
+
+deploy_llamacpp() {    # repo quant meta alias -> define CTX
+  local repo=$1 quant=$2 meta=$3 alias=$4
+  local flavor=cpu
+  (( VULKAN_OK )) && flavor=vulkan
+  [[ $GPU_VENDOR == nvidia && $GPU_OK == 0 ]] && warn "NVIDIA sem driver: llama.cpp vai rodar na CPU."
+  install_llamacpp "$flavor"
+
+  pick_gguf "$meta" "$quant"
+  local total=0 f sz
+  for f in "${GGUF_FILES[@]}"; do total=$(( total + $(meta_file_size "$meta" "$f") )); done
+  local total_mb=$(( total / 1048576 ))
+  log "Arquivo: $GGUF_MAIN (${#GGUF_FILES[@]} parte(s), $(human_mb "$total_mb"))"
+  if [[ $flavor == vulkan ]] && (( GPU_VRAM_MB > 0 && total_mb * 100 > GPU_VRAM_MB * 92 )); then
+    warn "Modelo ($(human_mb "$total_mb")) maior que a VRAM ($(human_mb "$GPU_VRAM_MB")). Escolha um quant menor ou use NGL=<camadas> pra offload parcial."
+    confirm "Continuar mesmo assim?" n || return 1
+  fi
+  check_disk "$total_mb" "$MODELS_DIR"
+  for f in "${GGUF_FILES[@]}"; do
+    sz=$(meta_file_size "$meta" "$f")
+    download_hf_file "$repo" "$f" "$MODELS_DIR/$repo/$f" "$sz"
+  done
+  local model_path="$MODELS_DIR/$repo/$GGUF_MAIN"
+
+  local ctx=${MAX_CTX:-0} ngl=$NGL attempt train got
+  for attempt in 1 2 3 4 5 6 7; do
+    write_launcher "export LD_LIBRARY_PATH=$(printf '%q' "$LLAMA_DIR")" \
+      "$LLAMA_DIR/llama-server" -m "$model_path" --alias "$alias" \
+      --host 127.0.0.1 --port "$BACKEND_PORT" --jinja -ngl "$ngl" -c "$ctx" -np 1
+    : >"$BACKEND_LOG"
+    systemctl enable llm-backend.service >/dev/null 2>&1
+    systemctl restart llm-backend.service
+    log "Subindo llama.cpp (tentativa $attempt, ctx=$([[ $ctx == 0 ]] && echo 'máximo do modelo' || echo "$ctx"), ngl=$ngl)"
+    if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 1800 llm-backend.service "$BACKEND_LOG"; then
+      got=$(curl -fsS "http://127.0.0.1:$BACKEND_PORT/props" 2>/dev/null | jq -r '.default_generation_settings.n_ctx // empty' || true)
+      [[ -z $got ]] && got=$(grep -oP '\bn_ctx\s*=\s*\K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
+      CTX=${got:-$ctx}
+      log "llama.cpp no ar. Contexto efetivo: $CTX tokens"
+      return 0
+    fi
+    systemctl stop llm-backend.service
+    if grep -qiE 'unknown model architecture|invalid magic|failed to read' "$BACKEND_LOG"; then
+      tail -n 30 "$BACKEND_LOG" >&2
+      die "Esse GGUF não é suportado por este llama.cpp."
+    fi
+    local status; status=$(systemctl show -p ExecMainStatus --value llm-backend.service)
+    if grep -qiE 'alloc|out of memory|OutOfDeviceMemory|failed to create context|failed to initialize the context' "$BACKEND_LOG" || [[ $status == 9 ]]; then
+      train=$(grep -oP 'n_ctx_train\s*=\s*\K[0-9]+' "$BACKEND_LOG" | head -n1 || true)
+      [[ $ctx == 0 ]] && ctx=${train:-32768}
+      if (( ctx > 4096 )); then
+        ctx=$(( ctx / 2 / 1024 * 1024 ))
+        warn "Não coube na memória; reduzindo contexto para $ctx."
+        continue
+      fi
+      if [[ $ngl != 0 ]]; then
+        warn "Nem com contexto 4096 coube na GPU; caindo para CPU (ngl=0) — vai ser lento."
+        ngl=0; ctx=8192; continue
+      fi
+    fi
+    tail -n 40 "$BACKEND_LOG" >&2
+    die "llama.cpp falhou ao subir (log completo: $BACKEND_LOG)."
+  done
+  die "llama.cpp não subiu após várias reduções de contexto."
+}
+
+# ----------------------------------------------------------------------------- gateway
+deploy_gateway() {     # alias ctx maxout
+  local alias=$1 ctx=$2 maxout=$3 key
+  install_uv
+  if [[ ! -x $GW_VENV/bin/litellm ]]; then
+    step "Instalando gateway LiteLLM"
+    uv venv --python 3.12 "$GW_VENV"
+    uv pip install --python "$GW_VENV/bin/python" 'litellm[proxy]'
+  fi
+  key=$(state_get API_KEY)
+  if [[ -z $key ]]; then key="sk-local-$(openssl rand -hex 24)"; state_set API_KEY "$key"; fi
+  printf 'LITELLM_MASTER_KEY=%s\n' "$key" >"$GW_ENV"; chmod 600 "$GW_ENV"
+
+  item() {
+    cat <<EOF
+  - model_name: "$1"
+    litellm_params:
+      model: "openai/$alias"
+      api_base: "http://127.0.0.1:$BACKEND_PORT/v1"
+      api_key: "none"
+    model_info:
+      max_input_tokens: $ctx
+      max_output_tokens: $maxout
+EOF
+  }
+  {
+    echo "model_list:"
+    item "$alias"
+    item "*"          # qualquer nome de modelo (ex.: claude-*) cai no modelo local
+    cat <<'EOF'
+litellm_settings:
+  drop_params: true
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+EOF
+  } >"$GW_CONF"
+  chmod 600 "$GW_CONF"
+
+  write_units
+  : >"$GATEWAY_LOG"
+  systemctl enable llm-gateway.service >/dev/null 2>&1
+  systemctl restart llm-gateway.service
+  log "Subindo gateway na porta $GATEWAY_PORT"
+  wait_up "http://127.0.0.1:$GATEWAY_PORT/v1/models" 180 llm-gateway.service "$GATEWAY_LOG" "Authorization: Bearer $key" \
+    || { tail -n 30 "$GATEWAY_LOG" >&2; die "Gateway LiteLLM não subiu (log: $GATEWAY_LOG)."; }
+
+  step "Testando as duas APIs pelo gateway"
+  local r
+  r=$(curl -sS -m 600 "http://127.0.0.1:$GATEWAY_PORT/v1/chat/completions" \
+      -H "Authorization: Bearer $key" -H 'Content-Type: application/json' \
+      -d "$(jq -nc --arg m "$alias" '{model:$m,max_tokens:64,messages:[{role:"user",content:"Responda apenas: ok"}]}')" || true)
+  if jq -e '.choices[0].message' <<<"$r" >/dev/null 2>&1; then
+    log "OpenAI    /v1/chat/completions: OK -> $(jq -r '.choices[0].message.content // "" | gsub("\n";" ")' <<<"$r" | cut -c1-60)"
+  else warn "OpenAI    /v1/chat/completions falhou: ${r:0:300}"; fi
+  r=$(curl -sS -m 600 "http://127.0.0.1:$GATEWAY_PORT/v1/messages" \
+      -H "Authorization: Bearer $key" -H 'anthropic-version: 2023-06-01' -H 'Content-Type: application/json' \
+      -d "$(jq -nc --arg m "$alias" '{model:$m,max_tokens:64,messages:[{role:"user",content:"Responda apenas: ok"}]}')" || true)
+  if jq -e '.content' <<<"$r" >/dev/null 2>&1; then
+    log "Anthropic /v1/messages        : OK"
+  else warn "Anthropic /v1/messages falhou (Claude Code depende dele): ${r:0:300}"; fi
+}
+
+# ----------------------------------------------------------------------------- deploy
+deploy_model() {       # deploy_model ORG/REPO[:QUANT]
+  local id=$1 repo quant=
+  id=${id#https://huggingface.co/}; id=${id%/}
+  repo=${id%%:*}; [[ $id == *:* ]] && quant=${id#*:}
+  [[ $repo =~ ^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || die "Identifier inválido: '$id' (formato ORG/REPO ou ORG/REPO:QUANT)"
+  step "Modelo: $repo${quant:+  [$quant]}"
+
+  load_hf_token
+  local meta code gated
+  meta=$(mktemp)
+  code=$(hf_api "$repo" "$meta")
+  if [[ $code == 401 || $code == 403 ]] && [[ -z ${HF_TOKEN:-} ]]; then
+    HF_TOKEN=$(ask_secret "Repo privado. HF token (hf_...): ")
+    code=$(hf_api "$repo" "$meta")
+  fi
+  case $code in
+    200) ;;
+    404) die "Repo '$repo' não existe no Hugging Face." ;;
+    401|403) die "Sem acesso a '$repo' (token inválido ou sem permissão)." ;;
+    *) die "Hugging Face API respondeu HTTP $code." ;;
+  esac
+  gated=$(jq -r '.gated // false' "$meta")
+  if [[ $gated != false && -z ${HF_TOKEN:-} ]]; then
+    HF_TOKEN=$(ask_secret "Modelo gated ($gated): HF token de uma conta que aceitou os termos (hf_...): ")
+    [[ -n $HF_TOKEN ]] || die "Modelo gated precisa de token."
+  fi
+  if [[ -n ${HF_TOKEN:-} ]]; then
+    local probe; local -a h; mapfile -t h < <(hf_auth_args)
+    probe=$(jq -r '.siblings[] | select(.rfilename|test("\\.(json|gguf|safetensors)$")) | .rfilename' "$meta" | head -n1)
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -I "${h[@]}" "https://huggingface.co/$repo/resolve/main/$probe" || echo 000)
+    [[ $code =~ ^[23] ]] || die "Token sem acesso aos arquivos (HTTP $code). Aceite os termos em https://huggingface.co/$repo"
+    save_hf_token
+  fi
+
+  local n_gguf n_st
+  n_gguf=$(jq '[.siblings[] | select(.rfilename|test("\\.gguf$"))] | length' "$meta")
+  n_st=$(jq '[.siblings[] | select(.rfilename|test("\\.safetensors$"))] | length' "$meta")
+
+  step "Checando GPU"
+  test_gpu
+  [[ $(state_get NEED_REBOOT) == 1 ]] && die "Reinicie a máquina (driver novo) e rode de novo."
+
+  local engine=$ENGINE
+  if [[ $engine == auto ]]; then
+    if   (( n_st > 0 && GPU_OK )); then engine=vllm
+    elif (( n_gguf > 0 ));         then engine=llamacpp
+    elif (( n_st > 0 ));           then die "Repo safetensors exige GPU NVIDIA (vLLM). Nesta máquina use um repo GGUF (procure '$(basename "$repo") GGUF' no HF)."
+    else die "Repo sem .safetensors nem .gguf."
+    fi
+  fi
+  log "Engine: $engine"
+
+  local alias
+  alias=$(basename "$repo" | tr '[:upper:]' '[:lower:]' | sed -E 's/[-_.]gguf$//')
+
+  local old; old=$(state_get MODEL_ID)
+  if [[ -n $old ]]; then systemctl stop llm-gateway.service llm-backend.service >/dev/null 2>&1 || true; fi
+
+  : "${GATEWAY_PORT:=$(state_get GATEWAY_PORT)}"; : "${GATEWAY_PORT:=4000}"
+  state_set GATEWAY_PORT "$GATEWAY_PORT"
+  mkdir -p "$APP_DIR" "$MODELS_DIR" "$HF_HOME_DIR" "$LOG_DIR"
+  write_units
+
+  CTX=0
+  case $engine in
+    vllm)     deploy_vllm "$repo" "$meta" "$alias" || die "Cancelado." ;;
+    llamacpp) deploy_llamacpp "$repo" "$quant" "$meta" "$alias" || die "Cancelado." ;;
+    *) die "ENGINE inválido: $engine" ;;
+  esac
+  rm -f "$meta"
+
+  local maxout=$(( CTX / 4 ))
+  (( maxout > 32000 )) && maxout=32000
+  (( maxout < 1024 )) && maxout=1024
+  (( CTX < 32768 )) && warn "Contexto de $CTX tokens é pequeno pro Claude Code (o prompt de sistema + ferramentas dele já consome bastante)."
+
+  deploy_gateway "$alias" "$CTX" "$maxout"
+
+  state_set MODEL_ID "$id"
+  state_set MODEL_ENGINE "$engine"
+  state_set MODEL_ALIAS "$alias"
+  state_set MODEL_CTX "$CTX"
+  state_set MODEL_MAXOUT "$maxout"
+  state_set MODEL_ACTIVE 1
+
+  if [[ -n $old && $old != "$id" ]] && confirm "Apagar arquivos do modelo anterior ($old)?" n; then
+    local oldrepo=${old%%:*}
+    rm -rf "${MODELS_DIR:?}/$oldrepo" "${HF_HOME_DIR:?}/hub/models--${oldrepo/\//--}" 2>/dev/null || true
+  fi
+  print_info
+}
+
+# ----------------------------------------------------------------------------- comandos de conexão
+print_info() {
+  local key alias ctx maxout model engine ip host base port
+  key=$(state_get API_KEY); alias=$(state_get MODEL_ALIAS); ctx=$(state_get MODEL_CTX)
+  maxout=$(state_get MODEL_MAXOUT); model=$(state_get MODEL_ID); engine=$(state_get MODEL_ENGINE)
+  port=$(state_get GATEWAY_PORT); port=${port:-4000}
+  ip=$(ts_ip); host=$(ts_dns)
+  [[ -z $host ]] && host=$ip
+  [[ -z $host ]] && host=$(hostname -I | awk '{print $1}')
+  if [[ -z $alias || -z $key ]]; then
+    log "Nenhum modelo configurado. Tailscale: ${host:-desconectado}${ip:+ ($ip)}"
+    return 0
+  fi
+  base="http://$host:$port"
+
+  local -a K=(ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN ANTHROPIC_MODEL ANTHROPIC_DEFAULT_OPUS_MODEL
+              ANTHROPIC_DEFAULT_SONNET_MODEL ANTHROPIC_DEFAULT_HAIKU_MODEL ANTHROPIC_SMALL_FAST_MODEL
+              CLAUDE_CODE_MAX_OUTPUT_TOKENS CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)
+  local -a V=("$base" "$key" "$alias" "$alias" "$alias" "$alias" "$alias" "$maxout" "1")
+  local i jqargs=()
+  for i in "${!K[@]}"; do jqargs+=(--arg "${K[i]}" "${V[i]}"); done
+
+  {
+    echo "=================================================================="
+    echo " Modelo HF     : $model   (engine: $engine)"
+    echo " Nome (model)  : $alias"
+    echo " Contexto máx. : $ctx tokens   |   saída máx. p/ Claude Code: $maxout"
+    echo " Base URL      : $base   ${ip:+(Tailscale IP: $ip)}"
+    echo " API key       : $key"
+    echo "=================================================================="
+    echo
+    echo "--- Claude Code · Linux/macOS (bash/zsh) ---"
+    for i in "${!K[@]}"; do printf 'export %s="%s"\n' "${K[i]}" "${V[i]}"; done
+    echo "claude"
+    echo
+    echo "--- Claude Code · Windows CMD (só esta janela) ---"
+    for i in "${!K[@]}"; do printf 'set "%s=%s"\n' "${K[i]}" "${V[i]}"; done
+    echo "claude"
+    echo
+    echo "--- Windows CMD (permanente; abra um terminal novo depois) ---"
+    for i in "${!K[@]}"; do printf 'setx %s "%s"\n' "${K[i]}" "${V[i]}"; done
+    echo
+    echo "--- Claude Code · PowerShell (só esta janela) ---"
+    for i in "${!K[@]}"; do printf '$env:%s="%s"\n' "${K[i]}" "${V[i]}"; done
+    echo "claude"
+    echo
+    echo "--- PowerShell (permanente) ---"
+    for i in "${!K[@]}"; do printf '[Environment]::SetEnvironmentVariable("%s","%s","User")\n' "${K[i]}" "${V[i]}"; done
+    echo
+    echo "--- Claude Code · settings.json (CLI, IDE e aba Code do app desktop) ---"
+    echo "Linux/macOS: ~/.claude/settings.json   |   Windows: %USERPROFILE%\\.claude\\settings.json"
+    jq -n '{env: $ARGS.named}' "${jqargs[@]}"
+    echo
+    echo "--- API OpenAI (qualquer cliente) ---"
+    echo "base_url = $base/v1"
+    echo "api_key  = $key"
+    echo "model    = $alias"
+    echo "curl $base/v1/chat/completions -H \"Authorization: Bearer $key\" -H \"Content-Type: application/json\" -d '{\"model\":\"$alias\",\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}]}'"
+    echo
+    echo "--- API Anthropic (/v1/messages) ---"
+    echo "curl $base/v1/messages -H \"Authorization: Bearer $key\" -H \"anthropic-version: 2023-06-01\" -H \"Content-Type: application/json\" -d '{\"model\":\"$alias\",\"max_tokens\":128,\"messages\":[{\"role\":\"user\",\"content\":\"oi\"}]}'"
+    echo
+    echo "Logs: $BACKEND_LOG  |  $GATEWAY_LOG     Serviços: llm-backend, llm-gateway"
+    echo "Rever isto depois: sudo bash llm-node.sh --info   (salvo em $CONNECT_FILE)"
+  } | tee "$CONNECT_FILE"
+  chmod 600 "$CONNECT_FILE"
+}
+
+# ----------------------------------------------------------------------------- menu
+model_menu() {
+  local preset=${1:-}
+  if [[ -n $preset ]]; then deploy_model "$preset"; return; fi
+
+  local cur active
+  cur=$(state_get MODEL_ID); active="parado"
+  systemctl is-active --quiet llm-gateway.service 2>/dev/null && active="ativo"
+  if [[ -n $cur ]]; then
+    echo
+    echo "Modelo atual: $cur ($(state_get MODEL_ENGINE), $active)"
+    echo "  1) Subir / trocar modelo"
+    echo "  2) Mostrar comandos de conexão"
+    echo "  3) Parar modelo"
+    echo "  4) Refazer setup base (apt / node / tailscale)"
+    echo "  0) Sair"
+    case $(ask "Opção [0]: " 0) in
+      1) ;;
+      2) print_info; return ;;
+      3) stop_model; return ;;
+      4) base_phase; model_menu; return ;;
+      *) return ;;
+    esac
+  fi
+  local id
+  id=$(ask "Identifier do Hugging Face (ex: Qwen/Qwen3-8B  ou  unsloth/Qwen3-8B-GGUF:Q4_K_M). Enter = pular: " "")
+  if [[ -z $id ]]; then log "Sem modelo desta vez."; return 0; fi
+  deploy_model "$id"
+}
+
+# =============================================================================
+main() {
+  local mode=auto arg_model=${HF_MODEL:-} force_base=0
+  while (( $# )); do
+    case $1 in
+      --base)    force_base=1 ;;
+      --model)   arg_model=${2:-}; shift ;;
+      --model=*) arg_model=${1#*=} ;;
+      --info)    mode=info ;;
+      --stop)    mode=stop ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "Opção desconhecida: $1 (veja --help)" ;;
+    esac
+    shift
+  done
+  [[ -t 0 ]] || exec 0</dev/null   # curl|bash: nenhum filho consome o resto do script
+
+  require_root
+  check_os
+  mkdir -p "$STATE_DIR" "$APP_DIR" "$LOG_DIR"; chmod 700 "$STATE_DIR"
+  log "llm-node $SCRIPT_VERSION"
+
+  if [[ $(state_get NEED_REBOOT) == 1 ]] && nvidia-smi >/dev/null 2>&1; then state_set NEED_REBOOT 0; fi
+
+  case $mode in
+    info) print_info; exit 0 ;;
+    stop) stop_model; exit 0 ;;
+  esac
+
+  if [[ $force_base == 1 || $(state_get BASE_DONE) != 1 ]]; then
+    base_phase
+    if [[ $(state_get NEED_REBOOT) == 1 ]]; then
+      warn "Pare aqui: reinicie (sudo reboot) e rode o mesmo comando. Ele vai direto pra parte do modelo."
+      exit 0
+    fi
+    if [[ -z $arg_model && -z $(state_get MODEL_ID) ]]; then
+      if ! confirm "Base pronto. Quer subir um modelo do Hugging Face agora?" n; then
+        log "Pronto. Tailscale: $(ts_dns) ($(ts_ip)). Rode o comando de novo quando quiser subir um modelo."
+        exit 0
+      fi
+    fi
+  else
+    log "Setup base já feito em $(state_get BASE_DATE) — indo direto pro modelo (--base pra refazer)."
+    if ! ts_running; then
+      warn "Tailscale não está conectado."
+      install_tailscale
+    fi
+  fi
+
+  model_menu "$arg_model"
+}
+
+main "$@"
