@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# llm-node.sh  —  Ubuntu 24.04+
+# llm-node.sh  —  Ubuntu 24.04+ / Debian 12+  (x86_64 e ARM64/aarch64)
 #
 #  1ª execução : apt update/upgrade, Node.js LTS, Tailscale (login com auth key),
 #                teste da GPU e, SE você quiser, sobe um modelo do Hugging Face.
@@ -161,19 +161,38 @@ usage() { sed -n '2,36p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//' || echo "veja o
 require_root() {
   [[ $EUID -eq 0 ]] || die "Rode como root:  curl -fsSL <url-raw> | sudo bash   ou   sudo bash llm-node.sh"
 }
+ARCH=x64
 check_os() {
   [[ -f /etc/os-release ]] || die "Sem /etc/os-release."
   # shellcheck disable=SC1091
   . /etc/os-release
-  [[ ${ID:-} == ubuntu ]] || die "Feito para Ubuntu (detectado: ${ID:-?})."
-  if (( HAS_SYSTEMD )); then
-    dpkg --compare-versions "${VERSION_ID:-0}" ge 24.04 || die "Precisa Ubuntu 24.04+ (detectado: ${VERSION_ID:-?})."
-  else
-    dpkg --compare-versions "${VERSION_ID:-0}" ge 22.04 || die "Precisa Ubuntu 22.04+ (detectado: ${VERSION_ID:-?})."
+  local id=${ID:-?} ver=${VERSION_ID:-} like=" ${ID_LIKE:-} " min
+  case $id in
+    ubuntu) if (( HAS_SYSTEMD )); then min=24.04; else min=22.04; fi ;;
+    debian) min=12 ;;
+    *)
+      if [[ $like == *" ubuntu "* || $like == *" debian "* ]]; then
+        warn "Distro derivada ($id, base:${ID_LIKE}). Seguindo como Debian/Ubuntu, sem garantia."; min=0
+      else
+        die "Feito para Ubuntu/Debian (detectado: $id)."
+      fi ;;
+  esac
+  if [[ -z $ver ]]; then
+    warn "Sem VERSION_ID (Debian testing/sid?). Seguindo sem checar versão."
+  elif [[ $min != 0 ]]; then
+    dpkg --compare-versions "$ver" ge "$min" || die "Precisa $id $min+ (detectado: $ver)."
+  fi
+  case $(uname -m) in
+    x86_64|amd64)  ARCH=x64 ;;
+    aarch64|arm64) ARCH=arm64 ;;
+    *) die "Arquitetura $(uname -m) não suportada (só x86_64 e ARM64)." ;;
+  esac
+  log "Sistema: ${PRETTY_NAME:-$id $ver}  |  arch: $ARCH"
+  if (( ! HAS_SYSTEMD )); then
     log "Modo container (sem systemd$( (( IN_COLAB )) && echo ', Colab')): serviços em background (setsid, sobrevivem ao fim do SSH), Tailscale userspace."
     [[ -n ${SSH_CONNECTION:-} && -z ${TMUX:-}${STY:-} ]] && warn "Rodando direto no SSH: se a conexão cair no meio da instalação, o script morre. Prefira rodar dentro do tmux."
   fi
-  [[ $(uname -m) == x86_64 ]] || warn "Arquitetura $(uname -m): vLLM/llama.cpp prebuilt aqui assumem x86_64."
+  return 0
 }
 
 # =============================================================================
@@ -539,7 +558,8 @@ deploy_vllm() {        # repo meta alias  -> define CTX
   if [[ ! -x $VLLM_VENV/bin/vllm ]]; then
     step "Instalando vLLM (demora alguns minutos)"
     uv venv --python 3.12 "$VLLM_VENV"
-    uv pip install --python "$VLLM_VENV/bin/python" vllm --torch-backend=auto
+    uv pip install --python "$VLLM_VENV/bin/python" vllm --torch-backend=auto \
+      || { rm -rf "$VLLM_VENV"; die "vLLM não instalou em $ARCH. Use um repo GGUF (ou ENGINE=llamacpp)."; }
   fi
   log "vLLM $("$VLLM_VENV/bin/python" -c 'import vllm; print(vllm.__version__)' 2>/dev/null || echo '?')"
 
@@ -623,13 +643,13 @@ llama_ok() {           # llama_ok flavor : binário roda e (cuda) enxerga a GPU
 install_llamacpp_prebuilt() {   # flavor -> 0 se instalou
   local flavor=$1 pat cpat="" maj rels found tag url curl_url tmp bin
   case $flavor in
-    cpu)    pat='^llama-.*-bin-ubuntu-x64\.(zip|tar\.gz)$' ;;
-    vulkan) pat='^llama-.*-bin-ubuntu-vulkan-x64\.(zip|tar\.gz)$' ;;
+    cpu)    pat="^llama-.*-bin-ubuntu-${ARCH}\\.(zip|tar\\.gz)\$" ;;
+    vulkan) pat="^llama-.*-bin-ubuntu-vulkan-${ARCH}\\.(zip|tar\\.gz)\$" ;;
     cuda)
       maj=$(nvidia-smi 2>/dev/null | grep -oP 'CUDA Version:\s*\K[0-9]+' | head -n1 || true)
       [[ -n $maj ]] || return 1
-      pat="^llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-x64\\.(zip|tar\\.gz)\$"
-      cpat="^cudart-llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-x64\\.(zip|tar\\.gz)\$" ;;
+      pat="^llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-${ARCH}\\.(zip|tar\\.gz)\$"
+      cpat="^cudart-llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-${ARCH}\\.(zip|tar\\.gz)\$" ;;
   esac
   # /releases/latest pode apontar pra release sem binários: pega a mais nova que TEM o asset
   rels=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30") \
