@@ -61,6 +61,7 @@ APP_DIR=/opt/llm-node
 MODELS_DIR=$APP_DIR/models
 HF_HOME_DIR=$APP_DIR/hf
 VLLM_VENV=$APP_DIR/vllm-venv
+HF_VENV=$APP_DIR/hf-venv
 GW_VENV=$APP_DIR/gateway-venv
 LLAMA_DIR=$APP_DIR/llama.cpp
 LAUNCHER=$APP_DIR/run-backend.sh
@@ -351,7 +352,22 @@ meta_size_mb() {   # meta regex -> MB
 }
 meta_file_size() { jq -r --arg f "$2" '.siblings[] | select(.rfilename==$f) | (.lfs.size // .size // 0)' "$1"; }
 
-download_hf_file() {   # repo arquivo destino tamanho_esperado
+ensure_hf_cli() {      # hf CLI (huggingface_hub + hf_xet) em venv próprio
+  if [[ -x $HF_VENV/bin/hf ]]; then return 0; fi
+  install_uv
+  log "Instalando CLI do Hugging Face (hf + hf_xet)"
+  uv venv --python 3.12 "$HF_VENV" >/dev/null
+  uv pip install --python "$HF_VENV/bin/python" -U 'huggingface_hub[hf_xet]' >/dev/null
+  [[ -x $HF_VENV/bin/hf ]] || { warn "CLI 'hf' não instalou; vou usar curl."; return 1; }
+  log "$("$HF_VENV/bin/hf" version 2>/dev/null | head -n1 || echo 'hf instalado')"
+}
+hf_cli() {             # roda o hf com cache/token/turbo do xet
+  local -a e=(HF_HOME="$HF_HOME_DIR" HF_XET_HIGH_PERFORMANCE=1 HF_HUB_DISABLE_TELEMETRY=1)
+  [[ -n ${HF_TOKEN:-} ]] && e+=(HF_TOKEN="$HF_TOKEN")
+  env "${e[@]}" "$HF_VENV/bin/hf" "$@"
+}
+
+download_hf_file() {   # fallback: curl com resume — repo arquivo destino tamanho_esperado
   local repo=$1 f=$2 dest=$3 exp=${4:-0}
   if [[ -f $dest ]] && (( exp > 0 )) && [[ $(stat -c %s "$dest") == "$exp" ]]; then
     log "Já baixado: $f"; return 0
@@ -543,14 +559,12 @@ torch.cuda.synchronize(); dt = time.time() - t
 print(f"    matmul fp16 {n}x{n}: {20*2*n**3/dt/1e12:.1f} TFLOPS")
 PY
 
-  step "Baixando $repo"
-  HF_HOME=$HF_HOME_DIR HF_TOKEN=${HF_TOKEN:-} "$VLLM_VENV/bin/python" - "$repo" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-p = snapshot_download(sys.argv[1], allow_patterns=[
-    "*.json", "*.safetensors", "*.model", "*.txt", "*.jinja", "*.tiktoken", "*.py", "tokenizer*"])
-print("    ->", p)
-PY
+  step "Baixando $repo com hf download"
+  ensure_hf_cli || die "vLLM precisa do CLI hf para baixar os pesos."
+  local -a inc=() pat
+  for pat in "*.json" "*.safetensors" "*.model" "*.txt" "*.jinja" "*.tiktoken" "*.py" "tokenizer*"; do inc+=(--include "$pat"); done
+  hf_cli download "$repo" "${inc[@]}" --max-workers 16 >/dev/null || die "hf download falhou (token/termos do modelo?)."
+  log "Pesos no cache: $HF_HOME_DIR"
 
   local tp=1
   case $GPU_COUNT in 2|4|8) tp=$GPU_COUNT ;; esac
@@ -749,9 +763,20 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
     confirm "Continuar mesmo assim?" n || return 1
   fi
   check_disk "$total_mb" "$MODELS_DIR"
+  step "Baixando ${#GGUF_FILES[@]} arquivo(s) com hf download"
+  if ensure_hf_cli && hf_cli download "$repo" "${GGUF_FILES[@]}" --local-dir "$MODELS_DIR/$repo" --max-workers 16; then
+    log "Download concluído (hf)."
+  else
+    warn "hf download falhou; usando curl."
+    for f in "${GGUF_FILES[@]}"; do
+      sz=$(meta_file_size "$meta" "$f")
+      download_hf_file "$repo" "$f" "$MODELS_DIR/$repo/$f" "$sz"
+    done
+  fi
   for f in "${GGUF_FILES[@]}"; do
     sz=$(meta_file_size "$meta" "$f")
-    download_hf_file "$repo" "$f" "$MODELS_DIR/$repo/$f" "$sz"
+    [[ -f $MODELS_DIR/$repo/$f ]] || die "Arquivo não baixou: $f"
+    (( sz > 0 )) && [[ $(stat -c %s "$MODELS_DIR/$repo/$f") != "$sz" ]] && die "Tamanho errado em $f (esperado $sz bytes). Rode de novo pra retomar."
   done
   local model_path="$MODELS_DIR/$repo/$GGUF_MAIN"
 
