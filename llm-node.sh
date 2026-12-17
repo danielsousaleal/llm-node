@@ -9,7 +9,7 @@
 #
 #  Modelo:
 #    repo safetensors + GPU NVIDIA  -> vLLM
-#    repo GGUF (qualquer máquina)   -> llama.cpp (Vulkan em NVIDIA/AMD/Intel, ou CPU)
+#    repo GGUF (qualquer máquina)   -> llama.cpp (CUDA NVIDIA, Vulkan AMD/Intel, ou CPU)
 #  Na frente fica o gateway LiteLLM com API key, expondo:
 #    API OpenAI    : http://HOST:4000/v1/chat/completions
 #    API Anthropic : http://HOST:4000/v1/messages   (é isso que o Claude Code usa)
@@ -37,10 +37,18 @@
 #    MAX_CTX (força contexto)  TOOL_PARSER  REASONING_PARSER (vLLM)  NGL (llama.cpp)
 #    GATEWAY_PORT=4000  BIND_ADDR=0.0.0.0  BACKEND_PORT=18080  GPU_MEM_UTIL=0.90
 #    ASSUME_YES=1 (responde "sim" pra tudo)
+#    LLAMA_INSTALL=auto|prebuilt|source  LLAMA_REINSTALL=1  LLAMA_UPDATE_SOURCE=1
+#    LLAMA_CUDA_VERSION=12.8 (força versão do pacote; ainda valida GPU)
+#    LLAMA_TRY_NEWER_CUDA=1 (permite runtime mais novo que o reportado pelo driver)
+#    LLAMA_CUDA_ARCH=80-real  LLAMA_BUILD_JOBS=4  LLAMA_RESUME_BUILD=1
+#    LLAMA_CUDA_FA_QUANTS=f16-f16 (build; combinações K-V separadas por ;)
+#    LLAMA_FA=auto|on|off  LLAMA_CACHE_K=f16  LLAMA_CACHE_V=f16
+#    LLAMA_BATCH=4096  LLAMA_UBATCH=1024  LLAMA_PARALLEL=1
+#    LLAMA_MTP=1  LLAMA_MTP_DRAFT=3  LLAMA_ALLOW_CPU_FALLBACK=1
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.6.0"
+SCRIPT_VERSION="1.7.0"
 
 GATEWAY_PORT="${GATEWAY_PORT:-}"
 BIND_ADDR="${BIND_ADDR:-0.0.0.0}"
@@ -692,100 +700,200 @@ PY
 }
 
 # ----------------------------------------------------------------------------- llama.cpp
-llama_ok() {           # llama_ok flavor : binário roda e (cuda) enxerga a GPU
-  LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --version >/dev/null 2>&1 || return 1
-  if [[ $1 == cuda ]]; then
-    local out
-    if out=$(LD_LIBRARY_PATH=$LLAMA_DIR "$LLAMA_DIR/llama-server" --list-devices 2>&1); then
-      grep -qi cuda <<<"$out" || { warn "llama.cpp CUDA não listou GPU CUDA."; return 1; }
-    fi
+# Não esconda a falha real do carregador CUDA. Não aceite apenas "loaded CUDA backend".
+llama_env() {
+  local dir=$1; shift
+  env LD_LIBRARY_PATH="$dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$dir/llama-server" "$@"
+}
+llama_ok() {
+  local flavor=$1 dir=${2:-$LLAMA_DIR} out
+  if ! out=$(llama_env "$dir" --version 2>&1); then
+    warn "llama-server --version falhou ($dir):"; printf '%s\n' "$out" >&2
+    ldd "$dir/llama-server" 2>/dev/null | grep -E 'not found' >&2 || true
+    return 1
   fi
-  return 0
+  [[ $flavor == cpu ]] && return 0
+  if ! out=$(llama_env "$dir" --list-devices 2>&1); then
+    warn "--list-devices falhou ($flavor):"; printf '%s\n' "$out" >&2; return 1
+  fi
+  printf '%s\n' "$out"
+  case $flavor in
+    cuda)   grep -Eiq '^[[:space:]]*CUDA[0-9]+[[:space:]]*:' <<<"$out" ;;
+    vulkan) grep -Eiq '^[[:space:]]*Vulkan[0-9]+[[:space:]]*:' <<<"$out" ;;
+    *) return 1 ;;
+  esac && return 0
+  warn "Nenhum dispositivo $flavor utilizável listado. Verifique libcuda, driver e CUDA_VISIBLE_DEVICES."
+  if [[ $flavor == cuda ]]; then
+    nvidia-smi >&2 || true
+    local lib
+    for lib in "$dir"/libggml-cuda.so*; do
+      [[ -f $lib ]] || continue
+      ldd "$lib" 2>/dev/null | grep -E 'not found|libcuda|libcublas' >&2 || true
+      break
+    done
+  fi
+  return 1
 }
 
-install_llamacpp_prebuilt() {   # flavor -> 0 se instalou
-  local flavor=$1 pat cpat="" maj rels found tag url curl_url tmp bin
+llama_publish() { # staging validado -> instalação; não apaga a anterior antes de validar
+  local stage=$1 flavor=$2 label=$3 backup="${LLAMA_DIR}.previous"
+  llama_ok "$flavor" "$stage" || return 1
+  printf '%s\n' "$label" >"$stage/.build" || return 1
+  rm -rf "$backup" || return 1
+  if [[ -e $LLAMA_DIR ]]; then mv "$LLAMA_DIR" "$backup" || return 1; fi
+  if ! mv "$stage" "$LLAMA_DIR"; then
+    [[ ! -e $backup ]] || mv "$backup" "$LLAMA_DIR"
+    return 1
+  fi
+  rm -rf "$backup"
+}
+
+llama_unpack() {
+  local archive=$1 url=$2 dest=$3
+  case $url in *.zip) unzip -q "$archive" -d "$dest" ;; *) tar -xzf "$archive" -C "$dest" ;; esac
+}
+
+llama_try_asset() (
+  # Subshell: limpa temporários inclusive após falhas; preserva instalação anterior.
+  local flavor=$1 tag=$2 url=$3 runtime=${4:-} tmp stage bin
+  tmp=$(mktemp -d "$APP_DIR/.llama-download.XXXXXX") || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir -p "$tmp/x" "$tmp/c" "$tmp/stage" || exit 1
+  stage=$tmp/stage
+  log "Release $tag: $(basename "$url")"
+  curl -fL --retry 3 --progress-bar -o "$tmp/pkg" "$url" || exit 1
+  llama_unpack "$tmp/pkg" "$url" "$tmp/x" || exit 1
+  if [[ -n $runtime ]]; then
+    curl -fL --retry 3 --progress-bar -o "$tmp/runtime" "$runtime" || exit 1
+    llama_unpack "$tmp/runtime" "$runtime" "$tmp/c" || exit 1
+  fi
+  bin=$(find "$tmp/x" -type f -name llama-server -print -quit)
+  [[ -n $bin ]] || { warn "Pacote sem llama-server."; exit 1; }
+  cp -a "$(dirname "$bin")"/. "$stage/" || exit 1
+  # Alguns pacotes separam bin/ e lib/. Preserve symlinks e não instale stubs do driver.
+  find "$tmp/x" "$tmp/c" \( -type f -o -type l \) -name '*.so*' ! -name 'libcuda.so*' \
+    -exec cp -a -t "$stage" {} + || exit 1
+  chmod +x "$stage/llama-server" || exit 1
+  llama_publish "$stage" "$flavor" "$flavor $tag prebuilt ($(basename "$url"))"
+)
+
+install_llamacpp_prebuilt() {
+  local flavor=$1 pat rels candidates tag url runtime drv="" drvnum=0 force=${LLAMA_CUDA_VERSION:-} force_num=0
   case $flavor in
     cpu)    pat="^llama-.*-bin-ubuntu-${ARCH}\\.(zip|tar\\.gz)\$" ;;
     vulkan) pat="^llama-.*-bin-ubuntu-vulkan-${ARCH}\\.(zip|tar\\.gz)\$" ;;
     cuda)
-      maj=$(nvidia-smi 2>/dev/null | grep -oP 'CUDA Version:\s*\K[0-9]+' | head -n1 || true)
-      [[ -n $maj ]] || return 1
-      pat="^llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-${ARCH}\\.(zip|tar\\.gz)\$"
-      cpat="^cudart-llama-.*-bin-ubuntu-cuda-${maj}\\.[0-9.]+-${ARCH}\\.(zip|tar\\.gz)\$" ;;
+      drv=$(nvidia-smi 2>/dev/null | sed -nE 's/.*CUDA Version: *([0-9]+\.[0-9]+).*/\1/p' | head -n1 || true)
+      if [[ $drv =~ ^([0-9]+)\.([0-9]+)$ ]]; then
+        drvnum=$((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]}))
+      fi
+      if [[ -n $force ]]; then
+        [[ $force =~ ^([0-9]+)\.([0-9]+)$ ]] || { warn "LLAMA_CUDA_VERSION inválida (ex.: 12.8)."; return 1; }
+        force_num=$((10#${BASH_REMATCH[1]} * 1000 + 10#${BASH_REMATCH[2]}))
+      fi
+      log "CUDA reportado pelo driver: ${drv:-desconhecido}; versão solicitada: ${force:-auto}"
+      pat="^llama-.*-bin-ubuntu-cuda-[0-9]+\\.[0-9]+-${ARCH}\\.(zip|tar\\.gz)\$" ;;
+    *) return 1 ;;
   esac
-  # /releases/latest pode apontar pra release sem binários: pega a mais nova que TEM o asset
-  rels=$(curl -fsSL "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30") \
-    || { warn "GitHub API indisponível (rate limit?)."; return 1; }
-  found=$(jq -r --arg p "$pat" --arg c "$cpat" '
-    [ .[] | select(.draft | not)
-      | { tag: .tag_name,
-          m: ([.assets[] | select(.name | test($p)) | .browser_download_url][0]),
-          c: (if $c == "" then "" else ([.assets[] | select(.name | test($c)) | .browser_download_url][0]) end) }
-      | select(.m != null and .c != null) ] | first // empty | "\(.tag) \(.m) \(.c)"' <<<"$rels")
-  [[ -n $found ]] || { warn "Nenhuma release recente com asset '$pat'."; return 1; }
-  read -r tag url curl_url <<<"$found"
-  log "Release $tag: $(basename "$url")"
-  tmp=$(mktemp -d); mkdir -p "$tmp/x" "$tmp/c"
-  curl -fL --retry 3 --progress-bar -o "$tmp/pkg" "$url" || return 1
-  case $url in *.zip) unzip -q "$tmp/pkg" -d "$tmp/x" ;; *) tar -xzf "$tmp/pkg" -C "$tmp/x" ;; esac
-  if [[ -n $curl_url ]]; then
-    curl -fL --retry 3 --progress-bar -o "$tmp/cudart" "$curl_url" || return 1
-    case $curl_url in *.zip) unzip -q "$tmp/cudart" -d "$tmp/c" ;; *) tar -xzf "$tmp/cudart" -C "$tmp/c" ;; esac
-  fi
-  bin=$(find "$tmp/x" -type f -name llama-server | head -n1)
-  [[ -n $bin ]] || { warn "llama-server não está no pacote."; return 1; }
-  rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
-  cp -a "$(dirname "$bin")"/. "$LLAMA_DIR"/
-  find "$tmp/c" -name '*.so*' -exec cp -a {} "$LLAMA_DIR"/ \; 2>/dev/null || true
-  chmod +x "$LLAMA_DIR/llama-server"
-  echo "$flavor $tag prebuilt" >"$LLAMA_DIR/.build"
-  rm -rf "$tmp"
-  llama_ok "$flavor"
+  rels=$(curl -fsSL --retry 2 "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=30") \
+    || { warn "GitHub API indisponível."; return 1; }
+  candidates=$(jq -r --arg p "$pat" --arg f "$flavor" --argjson drv "$drvnum" \
+    --argjson force "$force_num" --arg newer "${LLAMA_TRY_NEWER_CUDA:-0}" '
+    [ .[] | select(.draft | not) | . as $r
+      | [ .assets[] | select(.name | test($p)) | . as $a
+          | if $f == "cuda" then
+              (.name | capture("cuda-(?<major>[0-9]+)\\.(?<minor>[0-9]+)-")) as $v
+              | (($v.major|tonumber)*1000+($v.minor|tonumber)) as $n
+              | select(($force == 0 and ($drv == 0 or $n <= $drv or $newer == "1")) or ($force != 0 and $n == $force))
+              | {tag:$r.tag_name,url:$a.browser_download_url,n:$n,
+                 runtime: ([$r.assets[] | select(.name == ("cudart-" + $a.name)) | .browser_download_url][0] // "")}
+            else {tag:$r.tag_name,url:$a.browser_download_url,n:0,runtime:""} end ]
+      | sort_by(.n) | reverse | .[] ]
+    | .[:4][] | [.tag,.url,.runtime] | @tsv' <<<"$rels") || return 1
+  [[ -n $candidates ]] || { warn "Nenhum pacote compatível ($pat)."; return 1; }
+  while IFS=$'\t' read -r tag url runtime; do
+    [[ -n $url ]] || continue
+    if llama_try_asset "$flavor" "$tag" "$url" "$runtime"; then return 0; fi
+    warn "Pacote $tag $(basename "$url") não passou na validação."
+  done <<<"$candidates"
+  return 1
 }
 
-build_llamacpp() {     # flavor -> compila do código (fallback)
-  local flavor=$1 nvcc="" cc="" src=$APP_DIR/llama.cpp-src
-  local -a opts=(-DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF)
-  apt-get install -y -qq cmake git build-essential >/dev/null || return 1
+build_llamacpp() {
+  local flavor=$1 nvcc="" cc="" src=$APP_DIR/llama.cpp-src jobs stage build
+  local -a opts=(-DCMAKE_BUILD_TYPE=Release -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF
+    -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=ON -DGGML_NATIVE=ON
+    -DGGML_CUDA=OFF -DGGML_VULKAN=OFF)
+  apt-get install -y -qq cmake git build-essential ccache >/dev/null || return 1
+  jobs=${LLAMA_BUILD_JOBS:-$(nproc)}
+  [[ $jobs =~ ^[1-9][0-9]*$ ]] || { warn "LLAMA_BUILD_JOBS inválido."; return 1; }
   case $flavor in
     cuda)
-      nvcc=$(command -v nvcc || true); [[ -z $nvcc && -x /usr/local/cuda/bin/nvcc ]] && nvcc=/usr/local/cuda/bin/nvcc
-      [[ -n $nvcc ]] || { warn "nvcc não encontrado (sem CUDA toolkit)."; return 1; }
-      cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' .' || true)
-      opts+=(-DGGML_CUDA=ON -DCMAKE_CUDA_COMPILER="$nvcc")
-      [[ $cc =~ ^[0-9]+$ ]] && opts+=(-DCMAKE_CUDA_ARCHITECTURES="$cc") ;;
+      nvcc=${LLAMA_NVCC:-$(command -v nvcc || true)}
+      [[ -z $nvcc && -x /usr/local/cuda/bin/nvcc ]] && nvcc=/usr/local/cuda/bin/nvcc
+      [[ -n $nvcc && -x $nvcc ]] || { warn "nvcc não encontrado; instale toolkit compatível ou use pacote pré-compilado."; return 1; }
+      cc=${LLAMA_CUDA_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' .' | sort -u | sed -E '/^[0-9]+$/!d;s/$/-real/' | paste -sd ';' - || true)}
+      opts+=(-DGGML_CUDA=ON "-DCMAKE_CUDA_COMPILER=$nvcc" -DGGML_CUDA_FA=ON
+        -DGGML_CUDA_FA_ALL_QUANTS=OFF -DGGML_CUDA_GRAPHS=ON)
+      [[ -n $cc ]] && opts+=("-DCMAKE_CUDA_ARCHITECTURES=$cc")
+      if (( GPU_COUNT <= 1 )); then opts+=(-DGGML_CUDA_NCCL=OFF); else opts+=(-DGGML_CUDA_NCCL=ON); fi
+      log "nvcc: $nvcc | SM: ${cc:-auto} | jobs: $jobs"
+      "$nvcc" --version || return 1 ;;
     vulkan)
       apt-get install -y -qq libvulkan-dev glslc >/dev/null || return 1
       opts+=(-DGGML_VULKAN=ON) ;;
-    cpu) opts+=(-DGGML_NATIVE=ON) ;;
+    cpu) ;;
+    *) return 1 ;;
   esac
-  step "Compilando llama.cpp ($flavor) do código — alguns minutos"
-  rm -rf "$src"
-  git clone --depth 1 https://github.com/ggml-org/llama.cpp "$src" || return 1
-  cmake -S "$src" -B "$src/build" "${opts[@]}" || return 1
-  cmake --build "$src/build" --config Release -j"$(nproc)" --target llama-server || return 1
-  [[ -x $src/build/bin/llama-server ]] || return 1
-  rm -rf "$LLAMA_DIR"; mkdir -p "$LLAMA_DIR"
-  cp -a "$src/build/bin/." "$LLAMA_DIR/"
-  echo "$flavor $(git -C "$src" rev-parse --short HEAD) source" >"$LLAMA_DIR/.build"
-  llama_ok "$flavor"
+  if [[ ! -d $src/.git ]]; then
+    git clone --depth 1 https://github.com/ggml-org/llama.cpp "$src" || return 1
+  elif [[ ${LLAMA_UPDATE_SOURCE:-0} == 1 ]]; then
+    git -C "$src" pull --ff-only || return 1
+  fi
+  build=$src/build
+  # O build legado pode ser retomado sem alterar flags, quando solicitado.
+  if [[ ${LLAMA_RESUME_BUILD:-0} == 1 && -f $build/CMakeCache.txt ]]; then
+    if [[ $flavor == cuda ]] && ! grep -q '^GGML_CUDA:BOOL=ON$' "$build/CMakeCache.txt"; then
+      warn "Cache existente não é CUDA; reconfigure sem LLAMA_RESUME_BUILD."; return 1
+    elif [[ $flavor == vulkan ]] && ! grep -q '^GGML_VULKAN:BOOL=ON$' "$build/CMakeCache.txt"; then
+      warn "Cache existente não é Vulkan; reconfigure sem LLAMA_RESUME_BUILD."; return 1
+    elif [[ $flavor == cpu ]] && grep -Eq '^GGML_(CUDA|VULKAN):BOOL=ON$' "$build/CMakeCache.txt"; then
+      warn "Cache existente não é CPU; reconfigure sem LLAMA_RESUME_BUILD."; return 1
+    fi
+    log "Retomando build existente sem alterar CMakeCache."
+  else
+    if [[ $flavor == cuda ]] && grep -q 'GGML_CUDA_FA_QUANTS' "$src/ggml/CMakeLists.txt"; then
+      opts+=("-DGGML_CUDA_FA_QUANTS=${LLAMA_CUDA_FA_QUANTS:-${LLAMA_CACHE_K:-f16}-${LLAMA_CACHE_V:-f16}}")
+    fi
+    cmake -S "$src" -B "$build" "${opts[@]}" || return 1
+  fi
+  step "Compilando llama.cpp ($flavor) — cache e fontes preservados"
+  cmake --build "$build" --config Release -j"$jobs" --target llama-server || return 1
+  [[ -x $build/bin/llama-server ]] || return 1
+  stage=$(mktemp -d "$APP_DIR/.llama-build.XXXXXX") || return 1
+  if ! cp -a "$build/bin/." "$stage/" || ! llama_publish "$stage" "$flavor" "$flavor $(git -C "$src" rev-parse --short HEAD) source"; then
+    rm -rf "$stage"; return 1
+  fi
 }
 
-install_llamacpp() {   # flavor: cuda|vulkan|cpu
-  local flavor=$1
-  if [[ -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == "$flavor" ]] && llama_ok "$flavor"; then
+LLAMA_ACTIVE_FLAVOR=cpu
+install_llamacpp() {
+  local flavor=$1 mode=${LLAMA_INSTALL:-auto}
+  case $mode in auto|prebuilt|source) ;; *) die "LLAMA_INSTALL inválido: $mode" ;; esac
+  if [[ ${LLAMA_REINSTALL:-0} != 1 && -x $LLAMA_DIR/llama-server && $(cut -d' ' -f1 "$LLAMA_DIR/.build" 2>/dev/null) == "$flavor" ]] && llama_ok "$flavor"; then
+    LLAMA_ACTIVE_FLAVOR=$flavor
     log "llama.cpp já instalado ($(cat "$LLAMA_DIR/.build"))"; return 0
   fi
-  step "Instalando llama.cpp ($flavor)"
-  if install_llamacpp_prebuilt "$flavor" || build_llamacpp "$flavor"; then
+  step "Instalando llama.cpp ($flavor; $mode)"
+  if { [[ $mode != source ]] && install_llamacpp_prebuilt "$flavor"; } || { [[ $mode != prebuilt ]] && build_llamacpp "$flavor"; }; then
+    LLAMA_ACTIVE_FLAVOR=$flavor
     log "llama.cpp pronto: $(cat "$LLAMA_DIR/.build")"; return 0
   fi
-  if [[ $flavor != cpu ]]; then
-    warn "llama.cpp $flavor falhou (prebuilt e build); caindo para CPU."
+  if [[ $flavor != cpu && ${LLAMA_ALLOW_CPU_FALLBACK:-0} == 1 ]]; then
+    warn "Backend $flavor falhou; fallback CPU explicitamente autorizado."
     install_llamacpp cpu; return
   fi
-  die "Não consegui instalar o llama.cpp (prebuilt e build falharam). Veja $RUN_LOG."
+  die "Não consegui instalar llama.cpp ($flavor). Sem fallback silencioso para CPU. Log: $RUN_LOG"
 }
 
 GGUF_MAIN=; GGUF_FILES=()
@@ -854,8 +962,11 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
   local repo=$1 quant=$2 meta=$3 alias=$4
   local flavor=cpu
   if (( GPU_OK )); then flavor=cuda; elif (( VULKAN_OK )); then flavor=vulkan; fi
-  [[ $GPU_VENDOR == nvidia && $GPU_OK == 0 ]] && warn "NVIDIA sem driver: llama.cpp vai rodar na CPU."
+  if [[ $GPU_VENDOR == nvidia && $GPU_OK == 0 && ${LLAMA_ALLOW_CPU_FALLBACK:-0} != 1 ]]; then
+    die "NVIDIA detectada, mas driver indisponível. Corrija nvidia-smi ou autorize LLAMA_ALLOW_CPU_FALLBACK=1."
+  fi
   install_llamacpp "$flavor"
+  flavor=$LLAMA_ACTIVE_FLAVOR
 
   pick_gguf "$meta" "$quant"
   local total=0 f sz
@@ -885,15 +996,35 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
   local model_path="$MODELS_DIR/$repo/$GGUF_MAIN"
 
   local ctx=${MAX_CTX:-0} ngl=$NGL attempt train got
+  local fa=${LLAMA_FA:-auto} cache_k=${LLAMA_CACHE_K:-f16} cache_v=${LLAMA_CACHE_V:-f16}
+  local batch=${LLAMA_BATCH:-2048} ubatch=${LLAMA_UBATCH:-512} parallel=${LLAMA_PARALLEL:-1}
+  local mtp=${LLAMA_MTP:-0} draft=${LLAMA_MTP_DRAFT:-3}
+  local -a extra=()
+  [[ $flavor != cpu ]] || ngl=0
+  if [[ $flavor == cuda && $GPU_COUNT == 1 && $GPU_VRAM_MB -ge 75000 ]]; then
+    # Ponto de partida para A100 80 GB, H100 etc.; valores explícitos têm prioridade.
+    ctx=${MAX_CTX:-131072}; fa=${LLAMA_FA:-on}
+    batch=${LLAMA_BATCH:-4096}; ubatch=${LLAMA_UBATCH:-1024}
+  fi
+  for f in "$ctx" "$ngl" "$batch" "$ubatch" "$parallel" "$draft"; do
+    [[ $f =~ ^(0|[1-9][0-9]*)$ ]] || die "Parâmetro numérico llama.cpp inválido: $f"
+  done
+  (( batch > 0 && ubatch > 0 && ubatch <= batch && parallel > 0 && draft > 0 )) || die "Batch, microbatch, slots ou draft inválidos."
+  [[ $fa =~ ^(auto|on|off)$ ]] || die "LLAMA_FA deve ser auto, on ou off."
+  if [[ $mtp == 1 ]]; then
+    extra+=(--spec-type draft-mtp --spec-draft-n-max "$draft")
+  fi
   for attempt in 1 2 3 4 5 6 7; do
-    write_launcher "export LD_LIBRARY_PATH=$(printf '%q' "$LLAMA_DIR")" \
+    write_launcher "export LD_LIBRARY_PATH=$(printf '%q' "$LLAMA_DIR")\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" \
       "$LLAMA_DIR/llama-server" -m "$model_path" --alias "$alias" \
-      --host 127.0.0.1 --port "$BACKEND_PORT" --jinja -ngl "$ngl" -c "$ctx" -np 1
+      --host 127.0.0.1 --port "$BACKEND_PORT" --jinja -ngl "$ngl" -c "$ctx" -np "$parallel" \
+      -fa "$fa" -ctk "$cache_k" -ctv "$cache_v" -b "$batch" -ub "$ubatch" "${extra[@]}"
     : >"$BACKEND_LOG"
     svc_start llm-backend
     log "Subindo llama.cpp (tentativa $attempt, ctx=$([[ $ctx == 0 ]] && echo 'máximo do modelo' || echo "$ctx"), ngl=$ngl)"
     if wait_up "http://127.0.0.1:$BACKEND_PORT/health" 1800 llm-backend "$BACKEND_LOG"; then
       got=$(curl -fsS "http://127.0.0.1:$BACKEND_PORT/props" 2>/dev/null | jq -r '.default_generation_settings.n_ctx // empty' || true)
+      [[ -z $got ]] && got=$(grep -oP '\bn_ctx_per_seq\s*=\s*\K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
       [[ -z $got ]] && got=$(grep -oP '\bn_ctx\s*=\s*\K[0-9]+' "$BACKEND_LOG" | tail -n1 || true)
       CTX=${got:-$ctx}
       log "llama.cpp no ar. Contexto efetivo: $CTX tokens"
@@ -912,8 +1043,11 @@ deploy_llamacpp() {    # repo quant meta alias -> define CTX
         warn "Não coube na memória; reduzindo contexto para $ctx."
         continue
       fi
-      if [[ $ngl != 0 ]]; then
-        warn "Nem com contexto 4096 coube na GPU; caindo para CPU (ngl=0) — vai ser lento."
+      if (( ubatch > 128 )); then
+        ubatch=$((ubatch / 2)); warn "Reduzindo microbatch para $ubatch."; continue
+      fi
+      if [[ $ngl != 0 && ${LLAMA_ALLOW_CPU_FALLBACK:-0} == 1 ]]; then
+        warn "Fallback CPU explicitamente autorizado (ngl=0)."
         ngl=0; ctx=8192; continue
       fi
     fi
@@ -1144,7 +1278,11 @@ deploy_model() {       # ORG/REPO | ORG/REPO:QUANT | ORG/REPO/pasta/arquivo.gguf
 
   if [[ -n $old && $old != "$id" ]] && confirm "Apagar arquivos do modelo anterior ($old)?" n; then
     local oldrepo=${oldrepo_saved:-${old%%:*}}
-    rm -rf "${MODELS_DIR:?}/$oldrepo" "${HF_HOME_DIR:?}/hub/models--${oldrepo/\//--}" 2>/dev/null || true
+    if [[ $oldrepo == "$repo" ]]; then
+      warn "Mesmo repositório: preservando arquivos para não apagar o modelo atual."
+    else
+      rm -rf "${MODELS_DIR:?}/$oldrepo" "${HF_HOME_DIR:?}/hub/models--${oldrepo/\//--}" 2>/dev/null || true
+    fi
   fi
   print_info
 }
@@ -1253,7 +1391,7 @@ main() {
   while (( $# )); do
     case $1 in
       --base)    force_base=1 ;;
-      --model)   arg_model=${2:-}; shift ;;
+      --model)   [[ $# -ge 2 ]] || die "--model exige um identificador."; arg_model=$2; shift ;;
       --model=*) arg_model=${1#*=} ;;
       --info)    mode=info ;;
       --stop)    mode=stop ;;
